@@ -248,3 +248,27 @@ def test_interpolated_track_has_a_box_on_every_frame():
     _, boxes = _smooth_track(n=10, size=150, step=4)
     dense = interpolate_track(_track_from(boxes, stride=4))
     assert set(dense) == set(range(37))
+
+
+def test_coverage_counts_detections_not_interpolated_frames():
+    """A 2 s window with only two detections is not covered, whatever interpolation fills in."""
+    from khoroos.config import params_for_preset
+    from khoroos.pipeline.types import Track, TrackObservation
+    from khoroos.tracking.tracklets import build_tracklets
+
+    def track(frames):
+        return Track(
+            1, [TrackObservation(f, f / 25, (100.0, 100.0, 260.0, 240.0), 0.9) for f in frames]
+        )
+
+    params = params_for_preset("balanced", min_window_coverage=1.0)  # stride 2, 2 s windows
+    sparse, rejects = build_tracklets(track([0, 50]), params, 25.0, 640, 480)
+    assert not sparse and rejects["coverage"] >= 1
+
+    dense, _ = build_tracklets(track(range(0, 52, 2)), params, 25.0, 640, 480)
+    assert dense, "a detection on every detector frame covers the window"
+
+    # Half the detector frames detected: kept at 0.5, refused at 0.6.
+    half = track([f for f in range(0, 52, 2) if f % 4 == 0] + [50])
+    assert build_tracklets(half, params_for_preset("balanced", min_window_coverage=0.5), 25.0, 640, 480)[0]
+    assert not build_tracklets(half, params_for_preset("balanced", min_window_coverage=0.6), 25.0, 640, 480)[0]

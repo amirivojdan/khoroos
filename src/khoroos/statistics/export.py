@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from khoroos.pipeline.types import AnalysisResult
@@ -84,7 +89,16 @@ def per_bird_to_csv(result: AnalysisResult, path: str | Path) -> Path:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(
-            ["video", "track_id", "start_s", "end_s", "observed_s", "dominant", "n_windows"]
+            [
+                "video",
+                "track_id",
+                "start_s",
+                "end_s",
+                "observed_s",
+                "dominant",
+                "n_windows",
+                "uncertain_share",
+            ]
             + [f"share_{c}" for c in classes]
         )
         for values in per_bird.values():
@@ -96,27 +110,49 @@ def per_bird_to_csv(result: AnalysisResult, path: str | Path) -> Path:
                     values["start_s"],
                     values["end_s"],
                     values["observed_seconds"],
-                    values["dominant"],
+                    values["dominant"] or "",
                     values["n_windows"],
+                    values.get("uncertain_share", 0.0),
                 ]
                 + [shares.get(c, 0.0) for c in classes]
             )
     return path
 
 
-def export_all(result: AnalysisResult, output_dir: str | Path) -> dict[str, Path]:
-    """Write the full export bundle into ``output_dir``."""
+@contextmanager
+def published(output_dir: str | Path) -> Iterator[Path]:
+    """A scratch folder in ``output_dir`` whose files move into it once all are written.
+
+    Each file appears complete or not at all: a full disk or a crash part-way leaves no
+    truncated file under a final name for a reader, or the web interface, to take as done.
+    """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=".partial-", dir=output_dir))
+    try:
+        yield scratch
+        for written in sorted(scratch.iterdir()):
+            os.replace(written, output_dir / written.name)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
-    paths = {
-        "result": result.save_json(output_dir / "result.json"),
-        "predictions": predictions_to_csv(result, output_dir / "predictions.csv"),
-        "time_budget": time_budget_to_csv(result, output_dir / "time_budget.csv"),
-        "per_bird": per_bird_to_csv(result, output_dir / "per_bird.csv"),
+
+def export_all(result: AnalysisResult, output_dir: str | Path) -> dict[str, Path]:
+    """Write the full export bundle into ``output_dir``, each file complete or not at all."""
+    output_dir = Path(output_dir)
+    with published(output_dir) as scratch:
+        result.save_json(scratch / "result.json")
+        predictions_to_csv(result, scratch / "predictions.csv")
+        time_budget_to_csv(result, scratch / "time_budget.csv")
+        per_bird_to_csv(result, scratch / "per_bird.csv")
+        (scratch / "metrics.json").write_text(
+            json.dumps(result.metrics, indent=2), encoding="utf-8"
+        )
+    names = {
+        "result": "result.json",
+        "predictions": "predictions.csv",
+        "time_budget": "time_budget.csv",
+        "per_bird": "per_bird.csv",
+        "metrics": "metrics.json",
     }
-
-    metrics_path = output_dir / "metrics.json"
-    metrics_path.write_text(json.dumps(result.metrics, indent=2), encoding="utf-8")
-    paths["metrics"] = metrics_path
-    return paths
+    return {key: output_dir / name for key, name in names.items()}

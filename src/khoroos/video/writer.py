@@ -7,7 +7,6 @@ directly in the browser, which the UI needs for the results player.
 from __future__ import annotations
 
 import logging
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable
 from fractions import Fraction
@@ -19,6 +18,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 from khoroos.config import UNCERTAIN_LABEL
 from khoroos.interfaces import VideoReader
 from khoroos.pipeline.types import AnalysisResult
+from khoroos.statistics.metrics import behaviour_at, behaviour_index
 from khoroos.tracking.tracklets import interpolate_track
 from khoroos.video.reader import VideoSource
 
@@ -43,7 +43,8 @@ PALETTE = [
     "#2c3e50",
 ]
 UNCERTAIN_COLOUR = "#9aa3ad"
-TRACK_PALETTE = [
+#: Each track's marker colour, as the web viewer's ``TRACK_COLOURS``.
+TRACK_PALETTE = (
     "#00c2e8",
     "#ffd166",
     "#ef476f",
@@ -54,8 +55,7 @@ TRACK_PALETTE = [
     "#f472b6",
     "#38bdf8",
     "#facc15",
-]
-TRAIL_SECONDS = 2.0
+)
 
 
 def colour_for(label: str, classes: list[str]) -> str:
@@ -88,12 +88,15 @@ def render_overlay(
     max_seconds: float | None = None,
     *,
     source_factory: Callable[[str | Path], VideoReader] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> Path:
     """Draw tracked boxes and predicted actions onto the video.
 
     Each bird's box is coloured by the action predicted for the window it falls in, with
     its track ID and confidence. Uncertain windows are left unmarked. The reader factory
-    is shared with analysis when called through AnalysisRunner.
+    is shared with analysis when called through AnalysisRunner. ``should_cancel`` is checked
+    between batches of frames; when it fires, the partial file is removed and
+    :class:`~khoroos.pipeline.analyze.CancelledError` raised.
     """
     try:
         import av  # noqa: F401 — check availability before opening the reader
@@ -105,7 +108,11 @@ def render_overlay(
 
     source = (source_factory or VideoSource)(video_path)
     try:
-        return _render_source(source, result, output_path, max_seconds)
+        return _render_source(source, result, output_path, max_seconds, should_cancel)
+    except BaseException:
+        # A half-written file is not an annotated video; do not leave it to be served.
+        output_path.unlink(missing_ok=True)
+        raise
     finally:
         source.close()
 
@@ -115,36 +122,26 @@ def _render_source(
     result: AnalysisResult,
     output_path: Path,
     max_seconds: float | None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> Path:
     import av
 
+    from khoroos.pipeline.analyze import CancelledError
+
     classes = list(result.model.classes)
 
-    # Index predictions by track so the per-frame lookup is a bisect, not a scan.
-    by_track: dict[int, list] = defaultdict(list)
-    for p in result.predictions:
-        by_track[p.track_id].append(p)
-    for preds in by_track.values():
-        preds.sort(key=lambda p: p.start_seconds)
-    starts = {tid: [p.start_seconds for p in preds] for tid, preds in by_track.items()}
+    # Each moment of a track belongs to one clip, by the time budget's rule: overlapping
+    # clips split their overlap halfway between their centres. Uncertain clips keep their
+    # share, during which nothing is drawn.
+    index = behaviour_index(result.predictions)
 
     def prediction_at(track_id: int, t: float):
-        preds = by_track.get(track_id)
-        if not preds:
-            return None
-        i = bisect_right(starts[track_id], t) - 1
-        if i < 0:
-            return None
-        candidate = preds[i]
-        return candidate if candidate.start_seconds <= t < candidate.end_seconds else None
+        return behaviour_at(index, track_id, t)
 
     # Boxes per frame, from the tracks.
     boxes_by_frame: dict[int, list[tuple[int, tuple[float, ...]]]] = defaultdict(list)
-    dense_tracks: dict[int, dict[int, np.ndarray]] = {}
     for track in result.tracks:
-        dense = interpolate_track(track)
-        dense_tracks[track.track_id] = dense
-        for frame_index, box in dense.items():
+        for frame_index, box in interpolate_track(track).items():
             boxes_by_frame[frame_index].append(
                 (track.track_id, tuple(float(value) for value in box))
             )
@@ -156,8 +153,6 @@ def _render_source(
 
     font = _load_font(max(14, source.info.width // 90))
     small_font = _load_font(max(12, source.info.width // 110))
-    trail_frames = max(1, int(round(TRAIL_SECONDS * fps)))
-    trail_step = max(1, int(round(fps / 8)))
 
     container = av.open(str(output_path), mode="w", options={"movflags": "+faststart"})
     try:
@@ -168,42 +163,36 @@ def _render_source(
         stream.options = {"crf": "23", "preset": "veryfast"}
 
         for start in range(0, limit, 32):
+            if should_cancel is not None and should_cancel():
+                raise CancelledError("Analysis cancelled.")
             indices = list(range(start, min(start + 32, limit)))
             frames = source.get_frames(indices)
             arrays = frames.permute(0, 2, 3, 1).contiguous().cpu().numpy()
 
             for offset, frame_index in enumerate(indices):
                 image = Image.fromarray(arrays[offset])
-                # RGBA drawing blends fading trail dots directly into the RGB frame.
+                # RGBA drawing blends the boxes' dark under-strokes into the RGB frame.
                 draw = ImageDraw.Draw(image, "RGBA")
                 t = frame_index / fps
 
                 present = boxes_by_frame.get(frame_index, [])
                 for track_id, box in present:
-                    trail_rgb = ImageColor.getrgb(track_colour(track_id))
-                    dense = dense_tracks[track_id]
-                    first_trail_frame = max(min(dense), frame_index - trail_frames)
-                    trail_indices = list(range(first_trail_frame, frame_index + 1, trail_step))
-                    if not trail_indices or trail_indices[-1] != frame_index:
-                        trail_indices.append(frame_index)
-                    for trail_index in trail_indices:
-                        trail_box = dense.get(trail_index)
-                        if trail_box is None:
-                            continue
-                        freshness = 1.0 - (frame_index - trail_index) / trail_frames
-                        alpha = int(35 + 220 * max(0.0, freshness))
-                        radius = 2 + int(4 * max(0.0, freshness))
-                        tx = 0.5 * (float(trail_box[0]) + float(trail_box[2]))
-                        ty = 0.5 * (float(trail_box[1]) + float(trail_box[3]))
-                        draw.ellipse(
-                            (tx - radius, ty - radius, tx + radius, ty + radius),
-                            fill=(*trail_rgb, alpha),
-                        )
+                    # Every tracked bird gets a marker at its centre, classified or not.
+                    cx = 0.5 * (box[0] + box[2])
+                    cy = 0.5 * (box[1] + box[3])
+                    half = max(4, source.info.width // 320)
+                    draw.rectangle(
+                        (cx - half - 1, cy - half - 1, cx + half + 1, cy + half + 1),
+                        fill=(0, 0, 0, 150),
+                    )
+                    draw.rectangle(
+                        (cx - half, cy - half, cx + half, cy + half), fill=track_colour(track_id)
+                    )
 
                     prediction = prediction_at(track_id, t)
                     # Uncertain windows are left unmarked. An uncertain result is the
                     # absence of a finding, and drawing one on the footage invites it to be
-                    # read as an observed behaviour. The trail still shows the bird, and the
+                    # read as an observed behaviour. The marker still shows the bird, and the
                     # time is still reported in the budget, where it is labelled uncertain.
                     if prediction is None or prediction.is_uncertain:
                         continue

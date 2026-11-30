@@ -39,7 +39,7 @@ def checkpoint_loader(monkeypatch, tmp_path):
                 assert all(clip.shape[0] == frames for clip in clips)
                 return Inputs(n=len(clips))
 
-        monkeypatch.setattr(module, "resolve_checkpoint", lambda *args: tmp_path)
+        monkeypatch.setattr(module, "resolve_checkpoint", lambda *args, **kwargs: tmp_path)
         monkeypatch.setitem(
             sys.modules,
             "transformers",
@@ -52,7 +52,9 @@ def checkpoint_loader(monkeypatch, tmp_path):
                 ),
             ),
         )
-        return ActionRecognizer(settings=Settings(device="cpu"), classes=classes)
+        return ActionRecognizer(
+            settings=Settings(device="cpu", action_format="fp32"), classes=classes
+        )
 
     return load
 

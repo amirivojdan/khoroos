@@ -15,7 +15,9 @@ Or from the command line::
 
 from khoroos.config import (
     ACTION_CLASSES,
+    ACTION_MODELS,
     BEHAVIOUR_GROUPS,
+    DETECTOR_MODELS,
     PRESETS,
     UNCERTAIN_LABEL,
     AnalysisParams,
@@ -47,7 +49,9 @@ __version__ = _installed_version()
 
 __all__ = [
     "ACTION_CLASSES",
+    "ACTION_MODELS",
     "BEHAVIOUR_GROUPS",
+    "DETECTOR_MODELS",
     "PRESETS",
     "UNCERTAIN_LABEL",
     "ActionPrediction",

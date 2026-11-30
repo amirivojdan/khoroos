@@ -11,12 +11,50 @@ from contextlib import suppress
 from typing import Any
 
 from khoroos.config import (
+    ACTION_MODELS,
+    DEFAULT_TRACKER,
+    DETECTOR_MODELS,
+    MAX_PREVIEW_SECONDS,
     PRESETS,
+    PREVIEW_SCORE_FLOOR,
+    TRACKERS,
     Settings,
     get_settings,
 )
 
 DEFAULT_PRESET = "balanced"
+
+
+def tracker_choices() -> list[dict[str, Any]]:
+    """Every tracker Khoroos offers, with a one-line description."""
+    return [{"id": name, "description": spec["description"]} for name, spec in TRACKERS.items()]
+
+
+def detector_choices() -> list[dict[str, Any]]:
+    """Every published detector, with what a user needs to choose between them."""
+    return [
+        {
+            "id": name,
+            "family": spec["family"],
+            "description": spec["description"],
+            "default_confidence": spec["default_confidence"],
+            "ap": spec["ap"],
+        }
+        for name, spec in DETECTOR_MODELS.items()
+    ]
+
+
+def action_choices() -> list[dict[str, Any]]:
+    """Every published behaviour model, with its accuracy on seen and unseen farms."""
+    return [
+        {
+            "id": name,
+            "description": spec["description"],
+            "macro_f1": spec["macro_f1"],
+            "unseen_farm_macro_f1": spec["unseen_farm_macro_f1"],
+        }
+        for name, spec in ACTION_MODELS.items()
+    ]
 
 
 def describe_environment(
@@ -87,6 +125,25 @@ def describe_environment(
         "metadata_error": metadata_error,
         "behaviour_groups": groups,
         "models": models,
+        "trackers": tracker_choices(),
+        "default_tracker": DEFAULT_TRACKER,
+        "detector_models": detector_choices(),
+        "default_detector": settings.detector_model,
+        # A custom checkpoint or repository, or an injected detector, replaces the published
+        # ones, so choosing among them would change nothing.
+        "detector_choice": detector is None
+        and settings.detector_path is None
+        and settings.detector_repo is None,
+        "action_models": action_choices(),
+        "default_action_model": settings.action_model,
+        # As for the detector: a custom or injected behaviour model replaces the published.
+        "action_choice": classifier is None
+        and settings.action_path is None
+        and settings.action_repo is None,
+        "preview": {
+            "score_floor": PREVIEW_SCORE_FLOOR,
+            "max_seconds": MAX_PREVIEW_SECONDS,
+        },
         "max_upload_mb": settings.max_upload_mb,
         "cache_dir": str(settings.cache_dir),
         "tracklet_directories": {

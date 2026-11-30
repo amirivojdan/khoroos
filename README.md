@@ -21,9 +21,10 @@ Developed at the [UT Smart Agriculture Lab](https://www.ut-smartagriculture.com/
 - **Detection and tracking:** locate chickens and follow their trajectories across frames.
 - **Behavior recognition:** classify single-bird clips into 15 behaviors, or select a subset
   such as feeding and drinking.
-- **Descriptive statistics:** time budgets, behavior bouts, detection counts, spatial summaries,
-  and per-track measurements.
-- **Interactive review:** inspect tracks and behavior timelines alongside the video in a browser.
+- **Descriptive statistics:** time budgets, behavior bouts, detection counts, activity heat
+  maps, and per-track measurements.
+- **Interactive review:** inspect tracks, routes, heat maps and behavior timelines over the
+  video in a browser.
 - **Exports:** save JSON, CSV tables, and an optional annotated video.
 - **Replaceable components:** bring your own detector, classifier, tracker, or statistics
   functions. Convert bounding-box annotations between YOLO and COCO formats.
@@ -41,7 +42,14 @@ khoroos ui
 ```
 
 The default models are public; no Hugging Face login is required. Downloads are cached for
-later runs, including offline use.
+later runs, including offline use. Other action models and lighter weight formats (FP16, INT8 and
+4-bit ONNX) can be selected with `--action-model` and `--action-format`, and other detectors
+with `--detector-model` and `--detector-format`; see
+[action models and formats](https://github.com/amirivojdan/khoroos/blob/main/docs/guide/configuration.md#action-models-and-formats)
+and [detectors and formats](https://github.com/amirivojdan/khoroos/blob/main/docs/guide/configuration.md#detectors-and-formats).
+Besides its own SORT tracker, Khoroos can link detections with ByteTrack, OC-SORT, BoT-SORT,
+C-BIoU or McByte (`--tracker`); see
+[trackers](https://github.com/amirivojdan/khoroos/blob/main/docs/guide/configuration.md#trackers).
 
 Open `http://127.0.0.1:8000`, select a video, choose a detail level, and start the analysis.
 Use the timeline to seek through the recording, select a track to follow one bird, and download
@@ -73,6 +81,12 @@ Analyze a full recording and save an annotated video:
 
 ```bash
 khoroos analyze farm.mp4 -o results/ --overlay
+```
+
+Analyze every video in a folder, loading the models once:
+
+```bash
+khoroos analyze recordings/ -o results/
 ```
 
 Report selected behaviors:
@@ -117,10 +131,11 @@ Each exported analysis includes:
 | File | Contents |
 | --- | --- |
 | `result.json` | Tracks, predictions, run parameters, and metadata |
-| `metrics.json` | Behavior budgets, bouts, detection counts, spatial summaries, and timelines |
+| `metrics.json` | Behavior budgets, bouts, detection counts, and timelines |
 | `predictions.csv` | One row per classified clip |
 | `time_budget.csv` | Duration and proportion per behavior |
 | `per_bird.csv` | Statistics per track |
+| `heatmap.png`, `heatmaps.npz` | Where birds spent their time, as a picture and as arrays per behaviour |
 | `annotated.mp4` | Video with boxes and labels, when `--overlay` is enabled |
 
 Statistics describe model-assigned labels. Uncertain predictions are reported separately,
@@ -152,6 +167,6 @@ Tests use stub models and generated videos; no model download is needed.
 ## Resources and licenses
 
 - [Documentation](https://github.com/amirivojdan/khoroos/blob/main/docs/index.md)
-- [ChickenAct dataset](https://zenodo.org/records/20672799) and [training notebook](https://github.com/amirivojdan/khoroos/blob/main/notebooks/vjepa2_chicken_action_recognition.ipynb)
-- Public models: [chicken detector](https://huggingface.co/amirivojdan/chicken_rtdetrv2) and [action classifier](https://huggingface.co/amirivojdan/chicken_vjepa2_action), licensed under CC BY-NC-SA 4.0.
+- [ChickenVerse dataset](https://zenodo.org/records/20672799) (ChickenDet and ChickenAct)
+- Public models: chicken detectors [YOLOX-S](https://huggingface.co/amirivojdan/khoroos_detector_yolox_s), [YOLOX-M](https://huggingface.co/amirivojdan/khoroos_detector_yolox_m) and [YOLOX-L](https://huggingface.co/amirivojdan/khoroos_detector_yolox_l), and D-FINE [N](https://huggingface.co/amirivojdan/khoroos_detector_dfine_n), [S](https://huggingface.co/amirivojdan/khoroos_detector_dfine_s), [M](https://huggingface.co/amirivojdan/khoroos_detector_dfine_m), [L](https://huggingface.co/amirivojdan/khoroos_detector_dfine_l) (default) and [X](https://huggingface.co/amirivojdan/khoroos_detector_dfine_x), and action classifiers [VideoMAE Small](https://huggingface.co/amirivojdan/khoroos_action_videomae_small), [Base](https://huggingface.co/amirivojdan/khoroos_action_videomae_base) (default) and [Large](https://huggingface.co/amirivojdan/khoroos_action_videomae_large), licensed under CC BY-NC-SA 4.0.
 - Code: [PolyForm Noncommercial License 1.0.0](https://github.com/amirivojdan/khoroos/blob/main/LICENSE).

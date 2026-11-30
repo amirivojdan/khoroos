@@ -152,6 +152,10 @@ def test_group_overrides_parse_cli_json():
         "0.1,0.1,0.1,0.9",         # zero width
         "0.1,0.2,0.3,banana",
         [0.1, 0.2, 0.3],
+        "0.1,0.1;0.5,0.5",           # two points
+        "0.1,0.1;0.5,0.5;0.9,0.9",   # no area
+        "0.1,0.1;1.5,0.2;0.5,0.8",   # outside the frame
+        "0.1,0.1;0.9;0.5,0.8",       # a point without y
     ],
 )
 def test_invalid_regions_of_interest_are_rejected(value):
@@ -165,11 +169,17 @@ def test_a_region_of_interest_is_accepted_as_text_or_a_sequence():
     """The CLI and an HTTP form send a string; Python and JSON callers send four numbers."""
     from khoroos.config import AnalysisParams
 
-    expected = (0.1, 0.25, 0.8, 0.9)
+    # A rectangle becomes its four corners.
+    expected = ((0.1, 0.25), (0.8, 0.25), (0.8, 0.9), (0.1, 0.9))
     assert AnalysisParams(roi="0.1,0.25,0.8,0.9").roi == expected
     assert AnalysisParams(roi=" 0.1 , 0.25 ,0.8, 0.9 ").roi == expected
     assert AnalysisParams(roi=[0.1, 0.25, 0.8, 0.9]).roi == expected
-    assert AnalysisParams(roi=(0, 0, 1, 1)).roi == (0.0, 0.0, 1.0, 1.0)
+    assert AnalysisParams(roi=(0, 0, 1, 1)).roi == ((0, 0), (1, 0), (1, 1), (0, 1))
+    # A polygon, as text or as points.
+    triangle = ((0.1, 0.1), (0.9, 0.2), (0.5, 0.8))
+    assert AnalysisParams(roi="0.1,0.1; 0.9,0.2 ;0.5,0.8").roi == triangle
+    assert AnalysisParams(roi=[[0.1, 0.1], [0.9, 0.2], [0.5, 0.8]]).roi == triangle
+    assert AnalysisParams(roi=triangle).model_dump()["roi"] == triangle
     # No region at all, however it is spelled by a surface that left the field blank.
     assert AnalysisParams().roi is None
     assert AnalysisParams(roi=None).roi is None
@@ -180,4 +190,5 @@ def test_the_region_shows_up_in_the_parameter_summary():
     from khoroos.config import AnalysisParams
 
     assert "roi=" not in AnalysisParams().describe()
-    assert "roi=0.1,0.25,0.8,0.9" in AnalysisParams(roi="0.1,0.25,0.8,0.9").describe()
+    summary = AnalysisParams(roi="0.1,0.25,0.8,0.9").describe()
+    assert "roi=0.1,0.25;0.8,0.25;0.8,0.9;0.1,0.9" in summary

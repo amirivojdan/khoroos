@@ -64,12 +64,20 @@ class MetricsCalculator(Protocol):
 
 
 def default_tracker(params: AnalysisParams) -> Tracker:
+    """The tracker ``params.tracker`` names: Khoroos's SORT, or one from ``trackers``."""
+    if params.tracker != "sort":
+        from khoroos.tracking.library import LibraryTracker
+
+        # The analyzer resolves the detector's default before building the tracker.
+        confidence = params.detection_confidence
+        return LibraryTracker(params.tracker, params, 0.30 if confidence is None else confidence)
+
     from khoroos.tracking.tracker import BirdTracker
 
     return BirdTracker(
         iou_threshold=params.track_iou_threshold,
         # max_age counts updates; configuration measures source frames.
-        max_age=max(1, int(np.ceil(params.track_max_age / params.detection_stride))),
+        max_age=max(1, int(np.ceil(params.track_max_age_frames() / params.detection_stride))),
         min_hits=params.track_min_hits,
     )
 

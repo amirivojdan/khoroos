@@ -50,8 +50,9 @@ nav:
       - Runner: reference/runner.md
       - Result types: reference/types.md
       - Extension contracts: reference/extensions.md
-  - Development: development.md
-  - Publishing: publishing.md
+  - Development:
+      - Working on Khoroos: development.md
+      - Publishing: publishing.md
 
 plugins:
   - search

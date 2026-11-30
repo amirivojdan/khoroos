@@ -68,22 +68,22 @@ when they become run records, so later settings edits cannot rewrite historical 
 ### Review findings and remaining work
 
 The September 2026 review found useful module boundaries, validated extension contracts,
-lazy model loading, and a substantial stub-based test suite. It also identified the following
-remaining design debt. These are open findings, not guarantees supplied by a passing suite.
+lazy model loading, and a substantial stub-based test suite. Its correctness findings were
+fixed in 0.4.0, each with regression tests: coverage now counts real detections; one
+temporal rule is shared by the statistics, the annotated video and the web viewer (tested
+in Python and, under Node, in JavaScript); uploads are unique and job video ownership is
+explicit; exports are published atomically and the analysis survives a failed or cancelled
+annotated video; `result.json` keeps every probability and a provenance record;
+`analyze_video()` releases the models it loaded. The remaining design debt:
 
 | Priority | Finding | Next bounded improvement |
 | --- | --- | --- |
-| High | `build_tracklets` measures coverage after interpolation; sparse evidence can look fully observed. | Define observation support separately from interpolated geometry, with stride-aware fixtures and labeled-footage validation. |
-| High | JS overlay lookup, Python overlay lookup, and metric interval assignment use different overlap/uncertainty rules. | Extract a shared temporal-support contract and test both language implementations with one fixture. |
-| High | Upload names use `id(file)`; source deletion infers ownership from location. | Use exclusive unique upload creation and explicit source ownership; cover interrupted uploads and deletion failures. |
-| High | Optional overlay/export failures and cancellation do not have a complete artifact lifecycle. | Record artifact availability separately and publish finished files atomically. |
 | Medium | Job state and SSE delivery span threads, unbounded subscriber queues, and one-shot browser recovery. | Publish consistent status snapshots and bound subscriber buffering; test reconnect and terminal-event delivery. |
-| Medium | The browser script combines setup, network state, rendering, interpolation, and interaction; asset-string tests do not execute these behaviors. | Extract pure lookup functions as needed and add browser tests for setup, progress, keyboard access, and review. |
+| Medium | Browser behaviour beyond `analysis.js` (setup, progress, keyboard access, review) is not exercised by the test suite. | Add executable browser tests for these flows. |
 | Medium | Metrics repeatedly partition the same predictions, while crop extraction repeats source-frame requests. | Share the interval partition within a metrics call; benchmark a bounded batch-level decode-reuse helper. |
 | Medium | Full results and dense geometry are retained for long recordings; job history disappears after restart. | Add durable per-job manifests and compact review queries with explicit memory limits. |
-| Medium | Source time assumes constant FPS, and serialized predictions retain only rounded top-k values. | Specify timestamp and archival contracts before introducing variable-rate support or result replay. |
+| Medium | Source time assumes a constant frame rate (documented in the outputs guide). | Specify a timestamp contract before introducing variable-rate support. |
 | Medium | Type checking is not enforced; locked CI does not cover fresh dependency resolution. | Introduce a gradual core-contract type baseline and a fresh-wheel decode/import smoke check. |
-| Low | `analyze_video()` has no explicit model cleanup, and its injected-model ownership is unspecified. | Define borrowed versus owned model lifetime before adding automatic cleanup; use an explicitly managed analyzer for repeated calls. |
 
 Prioritize correctness and ownership ahead of broad file splits. In particular, a full
 frontend rewrite, a new workflow engine, or removing documented convenience methods is not

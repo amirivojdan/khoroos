@@ -13,8 +13,8 @@ The Compose service requires:
   [NVIDIA's compatibility guide](https://docs.nvidia.com/deploy/cuda-compatibility/)).
 - The [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), configured for Docker.
 
-The default [detector](https://huggingface.co/amirivojdan/chicken_rtdetrv2) and
-[action classifier](https://huggingface.co/amirivojdan/chicken_vjepa2_action) are public.
+The default [detector](https://huggingface.co/amirivojdan/khoroos_detector_dfine_l) and
+[action classifier](https://huggingface.co/amirivojdan/khoroos_action_videomae_base) are public.
 No Hugging Face token is required.
 
 ## Start the web interface
@@ -26,7 +26,7 @@ docker compose up --build -d
 docker compose logs -f khoroos
 ```
 
-The first start downloads about 1.7 GB of model files. Open `http://localhost:8000` after the
+The first start downloads the default models in the format for the GPU, a few hundred megabytes. Open `http://localhost:8000` after the
 server starts. `docker compose ps` shows the health status. The health check verifies that the
 web interface responds; model inference starts with the first analysis.
 
@@ -36,8 +36,12 @@ The published port is bound to localhost. To change the port:
 KHOROOS_PORT=8080 docker compose up -d
 ```
 
-For access from a trusted network, also set `KHOROOS_BIND_HOST=0.0.0.0`. The web interface has
-no authentication; use an authenticated reverse proxy for remote access.
+For access from a trusted network, also set `KHOROOS_BIND_HOST=0.0.0.0`, and list the names
+other devices will use for this machine in `KHOROOS_ALLOWED_HOSTS`, comma-separated (for
+example `KHOROOS_ALLOWED_HOSTS=localhost,192.168.1.20,farm-pc`). The server refuses requests
+addressed to any other name, which stops a website from reaching it through a name it
+controls. The web interface has no authentication; use an authenticated reverse proxy for
+remote access.
 
 ## Storage and restarts
 

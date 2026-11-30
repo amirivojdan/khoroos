@@ -311,7 +311,7 @@ def test_region_of_interest_reaches_the_analysis(cli, synthetic_video, tmp_path,
         ["analyze", str(synthetic_video), "-o", str(tmp_path), "--roi", "0.1,0.25,0.8,0.9"],
     )
     assert result.exit_code == 0, result.output
-    assert seen["roi"] == (0.1, 0.25, 0.8, 0.9)
+    assert seen["roi"] == ((0.1, 0.25), (0.8, 0.25), (0.8, 0.9), (0.1, 0.9))
 
 
 def test_an_impossible_region_fails_before_the_models_load(synthetic_video, monkeypatch):
@@ -324,3 +324,50 @@ def test_an_impossible_region_fails_before_the_models_load(synthetic_video, monk
     result = runner.invoke(app, ["analyze", str(synthetic_video), "--roi", "0.9,0.1,0.2,0.5"])
     assert result.exit_code == 2
     assert "roi" in result.output
+
+
+def test_analyze_takes_several_videos_into_their_own_folders(cli, synthetic_video, tmp_path):
+    import shutil
+
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    for name in ("pen1.mp4", "pen2.mp4"):
+        shutil.copy(synthetic_video, folder / name)
+    (folder / "notes.txt").write_text("not a video")
+    output = tmp_path / "out"
+    result = cli.invoke(
+        app, ["analyze", str(folder), "-o", str(output), "-p", "fast", "--max-seconds", "2"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "(2 of 2)" in result.output
+    for name in ("pen1", "pen2"):
+        assert (output / name / "metrics.json").exists()
+
+
+def test_analyze_refuses_two_videos_with_one_name(cli, synthetic_video, tmp_path):
+    import shutil
+
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        shutil.copy(synthetic_video, tmp_path / folder / "pen.mp4")
+    result = cli.invoke(
+        app, ["analyze", str(tmp_path / "a" / "pen.mp4"), str(tmp_path / "b" / "pen.mp4")]
+    )
+    assert result.exit_code == 2
+    assert "share a name" in result.output
+
+
+def test_one_failed_video_does_not_stop_the_rest(cli, synthetic_video, tmp_path):
+    import shutil
+
+    good = tmp_path / "good.mp4"
+    shutil.copy(synthetic_video, good)
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video")
+    output = tmp_path / "out"
+    result = cli.invoke(
+        app, ["analyze", str(broken), str(good), "-o", str(output), "-p", "fast", "--max-seconds", "2"]
+    )
+    assert result.exit_code == 1
+    assert (output / "good" / "metrics.json").exists()
+    assert "1 of 2 videos failed" in result.output

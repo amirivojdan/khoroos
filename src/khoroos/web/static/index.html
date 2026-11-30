@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Khoroos — Poultry Behavior Statistics</title>
 <link rel="icon" href="/khoroos.png" type="image/png">
-  <link rel="stylesheet" href="/styles.css?v=roi-1">
+  <link rel="stylesheet" href="/styles.css?v=review-2">
 </head>
 <body data-screen="select" data-select-view="landing">
 
@@ -21,7 +21,6 @@
   </nav>
   <div class="topbar-right">
     <span id="device-badge" class="badge" hidden></span>
-    <button id="theme-toggle" class="btn btn-ghost" type="button" aria-label="Toggle colour theme">◐</button>
     <button id="new-analysis" class="btn btn-ghost" type="button" hidden>New analysis</button>
   </div>
 </header>
@@ -126,20 +125,98 @@
           <span id="device-hint" class="hint">Uses hardware on the machine running Khoroos. CPU inference can be slow. Choosing all GPUs splits every batch across them, so the batch sizes under Advanced settings stay totals.</span>
         </div>
 
-        <fieldset class="field roi-field">
-          <legend>Region of interest</legend>
-          <p class="hint">Drag a rectangle on the frame to analyse only part of it. A bird is
-            counted when the centre of its box falls inside. Leave it clear to use the whole
-            frame.</p>
+        <fieldset class="field pipeline-field">
+          <legend>Analysis pipeline</legend>
+          <p class="hint">Every video passes through these steps in order. Choose the model for
+            each step; larger models are slower but hold up better on unfamiliar footage. The
+            preview below tries the detector and tracker on this video.</p>
+          <ol class="pipeline">
+            <li class="pipeline-end">Video</li>
+            <li class="pipeline-step">
+              <span class="pipeline-step-head">
+                <span class="pipeline-num" aria-hidden="true">1</span>
+                <label for="opt-detector">Detect birds</label>
+              </span>
+              <select id="opt-detector" aria-describedby="detector-hint"></select>
+              <span id="detector-fixed" class="pipeline-fixed" hidden>The server's own detector</span>
+              <span id="detector-hint" class="pipeline-hint"></span>
+            </li>
+            <li class="pipeline-step">
+              <span class="pipeline-step-head">
+                <span class="pipeline-num" aria-hidden="true">2</span>
+                <label for="opt-tracker">Track each bird</label>
+              </span>
+              <select id="opt-tracker" aria-describedby="tracker-hint"></select>
+              <span id="tracker-hint" class="pipeline-hint">How detections are linked into one track per bird.</span>
+            </li>
+            <li class="pipeline-step">
+              <span class="pipeline-step-head">
+                <span class="pipeline-num" aria-hidden="true">3</span>
+                <label for="opt-action-model">Recognize behaviors</label>
+              </span>
+              <select id="opt-action-model" aria-describedby="action-hint"></select>
+              <span id="action-fixed" class="pipeline-fixed" hidden>The server's own behavior model</span>
+              <span id="action-hint" class="pipeline-hint"></span>
+            </li>
+            <li class="pipeline-end">Statistics</li>
+          </ol>
+        </fieldset>
+
+        <fieldset class="field roi-field preview-field">
+          <legend>Preview and region of interest</legend>
+          <p class="hint">See what the detector and tracker make of this video before the full
+            analysis. To analyse only part of the frame, click on it to place the corners of
+            a region (three or more), or drag for a rectangle; drag a corner to move it, and
+            double-click it to remove it. A bird is counted when the centre of its box falls
+            inside. Leave it clear to use the whole frame.</p>
+
+          <div id="preview-time-row" class="preview-time" hidden>
+            <label for="preview-time">Frame at</label>
+            <input id="preview-time" type="range" min="0" max="1" step="0.04" value="0">
+            <output id="preview-time-value" for="preview-time">0:00</output>
+          </div>
+
           <div id="roi-stage" class="roi-stage" hidden>
             <canvas id="roi-canvas" class="roi-canvas"></canvas>
-            <div id="roi-box" class="roi-box" hidden></div>
+            <svg id="roi-shape" class="roi-shape" viewBox="0 0 100 100" preserveAspectRatio="none"
+                 aria-hidden="true" hidden>
+              <path id="roi-dim" class="roi-dim" fill-rule="evenodd"></path>
+              <path id="roi-outline" class="roi-outline"></path>
+            </svg>
+            <div id="roi-handles" class="roi-handles"></div>
           </div>
           <p id="roi-status" class="hint">Choose a video to draw a region.</p>
+
+          <div id="preview-player" class="preview-player" hidden>
+            <button id="preview-play" class="btn btn-small" type="button">Pause</button>
+            <input id="preview-scrub" type="range" min="0" max="0" step="1" value="0"
+                   aria-label="Position in the tracking preview">
+            <span id="preview-clock" class="preview-clock"></span>
+            <button id="preview-back" class="btn btn-small" type="button">Back to the frame</button>
+          </div>
+
           <div class="roi-readout">
             <span id="roi-value" class="roi-value" role="status">Whole frame</span>
             <button id="roi-clear" class="btn btn-small" type="button" disabled>Clear region</button>
           </div>
+
+          <div class="preview-layers" role="group" aria-label="Show on the frame">
+            <label class="switch"><input id="layer-detections" type="checkbox" checked>
+              <span>Detector boxes</span></label>
+          </div>
+
+          <div id="preview-confidence-row" class="preview-confidence" hidden>
+            <label for="preview-confidence">Detector confidence</label>
+            <input id="preview-confidence" type="range" min="0.1" max="0.95" step="0.05" value="0.5">
+            <output id="preview-confidence-value" for="preview-confidence"></output>
+            <button id="preview-confidence-reset" class="btn btn-small" type="button">Use the detector's default</button>
+          </div>
+
+          <div class="preview-actions">
+            <button id="preview-detect" class="btn" type="button" disabled>Detect birds in this frame</button>
+            <button id="preview-track" class="btn" type="button" disabled>Track birds for 5 s from here</button>
+          </div>
+          <p id="preview-status" class="preview-status" role="status"></p>
         </fieldset>
 
       <details class="advanced">
@@ -155,7 +232,8 @@
         </div>
         <div class="field-row">
           <label for="opt-det-conf">Detector confidence</label>
-          <input id="opt-det-conf" type="number" min="0.05" max="0.95" step="0.05" value="0.3">
+          <input id="opt-det-conf" type="number" min="0.05" max="0.95" step="0.05"
+                 placeholder="detector default" title="Leave empty for the detector's own threshold (0.70 for YOLOX, 0.55 to 0.65 for D-FINE)">
         </div>
 
         <fieldset class="field">
@@ -172,7 +250,7 @@
           <div class="field-row">
             <label for="opt-act-batch">Action recognition (clips per batch)</label>
             <input id="opt-act-batch" type="number" min="1" step="1">
-            <span class="hint">Each clip is 64 frames, so this drives peak memory hardest.</span>
+            <span class="hint">Each clip is 16 or 64 frames, depending on the model, so this drives peak memory hardest.</span>
           </div>
         </fieldset>
 
@@ -264,7 +342,7 @@
       <span id="progress-eta" class="muted"></span>
     </div>
 
-    <ol id="stage-list" class="stages"></ol>
+    <p id="run-step" class="run-step-line" role="status" aria-live="polite"></p>
 
     <p id="running-message" class="running-message"></p>
 
@@ -274,6 +352,8 @@
 
 <!-- ==================== 3. RESULTS ==================== -->
 <section id="screen-results" class="screen" hidden>
+
+  <div id="run-notes" class="notice notice-warn run-notes" role="status" hidden></div>
 
   <!-- KPI row -->
   <div id="kpi-row" class="kpi-row"></div>
@@ -287,6 +367,14 @@
           <input id="tracks-switch" type="checkbox" checked>
           <span>Show tracks</span>
         </label>
+        <label class="switch" id="routes-switch-wrap">
+          <input id="routes-switch" type="checkbox">
+          <span>All routes</span>
+        </label>
+        <label class="switch" id="heat-switch-wrap">
+          <input id="heat-switch" type="checkbox">
+          <span>Heat map</span>
+        </label>
         <label class="switch" hidden id="overlay-switch-wrap">
           <input id="overlay-switch" type="checkbox">
           <span>Annotated</span>
@@ -299,12 +387,33 @@
       <video id="player" class="player" controls preload="metadata"></video>
       <canvas id="player-overlay" class="player-overlay" aria-hidden="true"></canvas>
     </div>
+    <div id="heat-controls" class="heat-controls" hidden>
+      <div id="heat-picker" class="field-row heat-picker">
+        <label for="heat-behaviour">Heat of</label>
+        <select id="heat-behaviour"></select>
+      </div>
+      <div class="heat-smoothing">
+        <label for="heat-spread">Smoothing</label>
+        <input id="heat-spread" type="range" min="0.1" max="1" step="0.05" value="0.3"
+          aria-describedby="heat-spread-value">
+        <output id="heat-spread-value" for="heat-spread"></output>
+      </div>
+      <div class="heat-legend" aria-hidden="true">
+        <span id="heat-less">less bird-time</span><span id="heat-ramp" class="heat-ramp"></span><span>more</span>
+      </div>
+    </div>
     <p class="hint player-hint">
       <span id="player-roi-hint" hidden>The dashed cyan outline marks the selected region of interest.</span>
-      Fading dots show each bird's recent path. A coloured box appears only while an action
-      was confidently recognised; its label and confidence describe that result. Windows the
-      model was unsure about are left unmarked here and counted as uncertain time in the
-      timeline below. Click a bird's row to follow just that one.
+      A square marks the centre of every tracked bird, in the colour of its route. A
+      coloured box appears only while an action was confidently recognised; its label and
+      confidence describe that result. Windows the model was unsure about are left unmarked
+      here and counted as uncertain time in the timeline below. <strong>All routes</strong>
+      draws every bird's whole route, each in its own colour: hover one for its bird, click to
+      follow it. <strong>Heat map</strong> shades
+      where birds spent their time, darker for more: hover for the time near a spot. A followed
+      bird's whole route is coloured by what it was doing, faint ahead and solid behind, from
+      the ring where its track starts to the square where it ends; click a point on it to jump
+      to when the bird was there.
     </p>
 
     <div class="timeline-block">
@@ -343,14 +452,9 @@
     </div>
 
     <div class="card">
-      <div class="card-head"><h2>Where activity happens</h2></div>
-      <p class="card-sub">Observations per area of the house. Denser areas are darker.</p>
-      <div id="chart-spatial" class="chart"></div>
-    </div>
-
-    <div class="card">
       <div class="card-head"><h2>Behaviour bouts</h2></div>
-      <p class="card-sub">A bout is an unbroken run of one behaviour by one bird.</p>
+      <p class="card-sub">A bout is an unbroken run of one behaviour by one bird. Mean lengths
+        count only bouts seen whole, not those cut off where a track starts or ends.</p>
       <div id="chart-bouts" class="chart"></div>
     </div>
   </div>
@@ -391,6 +495,7 @@
   </div>
 </dialog>
 
-<script src="/app.js?v=roi-2"></script>
+<script src="/analysis.js?v=review-2"></script>
+<script src="/app.js?v=review-2"></script>
 </body>
 </html>

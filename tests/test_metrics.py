@@ -12,6 +12,7 @@ from khoroos.statistics.metrics import (
     compute_metrics,
     group_shares,
     per_bird_budgets,
+    population_stats,
     time_budget,
 )
 
@@ -21,7 +22,13 @@ VIDEO = VideoInfo(
 
 
 def make_prediction(
-    track_id=1, start=0.0, end=2.0, label="resting", confidence=0.9, uncertain=False
+    track_id=1,
+    start=0.0,
+    end=2.0,
+    label="resting",
+    confidence=0.9,
+    uncertain=False,
+    box=(10.0, 10.0, 110.0, 110.0),
 ) -> ActionPrediction:
     return ActionPrediction(
         track_id=track_id,
@@ -30,7 +37,7 @@ def make_prediction(
         label=UNCERTAIN_LABEL if uncertain else label,
         confidence=confidence,
         probabilities={label: confidence},
-        box=(10.0, 10.0, 110.0, 110.0),
+        box=box,
         is_uncertain=uncertain,
     )
 
@@ -79,8 +86,8 @@ def test_group_shares_use_confident_time_only():
         make_prediction(start=4, end=8, uncertain=True),
     ]
     groups = group_shares(time_budget(predictions))
-    assert groups["maintenance"]["share"] == pytest.approx(0.5)
-    assert groups["locomotion"]["share"] == pytest.approx(0.5)
+    assert groups["maintenance"]["share_of_confident"] == pytest.approx(0.5)
+    assert groups["locomotion"]["share_of_confident"] == pytest.approx(0.5)
 
 
 def test_overlapping_windows_do_not_double_count_bird_time():
@@ -201,7 +208,7 @@ def test_compute_metrics_is_json_serialisable():
     ]
     metrics = compute_metrics(predictions, VIDEO, [(t / 25.0, 5) for t in range(0, 100, 5)])
     # Keys are used verbatim by the frontend, so a rename must break a test.
-    assert {"time_budget", "population", "timeline", "per_bird", "spatial"} <= set(metrics)
+    assert {"time_budget", "population", "timeline", "per_bird", "bouts"} <= set(metrics)
     json.dumps(metrics)
 
 
@@ -227,7 +234,6 @@ def test_statistics_never_emit_interpretations(label, uncertain):
         "timeline",
         "per_bird",
         "bouts",
-        "spatial",
     }
     assert metrics["time_budget"]["total_bird_seconds"] == 200
     assert metrics["time_budget"]["uncertain_share"] == (1 if uncertain else 0)
@@ -238,3 +244,48 @@ def test_class_subset_only_groups_available_labels():
     assert set(metrics["behaviour_groups"]) == {"ingestive"}
     assert metrics["behaviour_groups"]["ingestive"]["members"] == ["feeding"]
     assert compute_metrics([], VIDEO, [], classes=["custom"])["behaviour_groups"] == {}
+
+
+def test_a_birds_dominant_behaviour_is_never_uncertain():
+    predictions = [
+        make_prediction(track_id=1, label="feeding", start=0, end=2, uncertain=True),
+        make_prediction(track_id=1, label="feeding", start=2, end=4, uncertain=True),
+        make_prediction(track_id=1, label="resting", start=4, end=6),
+        make_prediction(track_id=2, label="resting", start=0, end=2, uncertain=True),
+    ]
+    per_bird = per_bird_budgets(predictions)
+    assert per_bird[1]["dominant"] == "resting"
+    assert per_bird[1]["uncertain_share"] == pytest.approx(2 / 3, abs=1e-3)
+    assert per_bird[2]["dominant"] is None
+
+
+def test_bouts_at_a_tracks_ends_are_censored():
+    predictions = [
+        make_prediction(label="feeding", start=0, end=2),
+        make_prediction(label="resting", start=2, end=4),
+        make_prediction(label="resting", start=4, end=6),
+        make_prediction(label="feeding", start=6, end=8),
+        make_prediction(label="preening", start=8, end=10),
+    ]
+    bouts = bout_stats(predictions)
+    # Feeding opens the track, so its first bout is censored; the second is complete.
+    assert bouts["feeding"]["n_bouts"] == 2
+    assert bouts["feeding"]["n_censored"] == 1
+    assert bouts["feeding"]["mean_complete_duration_s"] == pytest.approx(2.0)
+    assert bouts["resting"]["n_censored"] == 0
+    # Preening closes the track: censored, so no complete bout to average.
+    assert bouts["preening"]["n_censored"] == 1
+    assert bouts["preening"]["mean_complete_duration_s"] is None
+
+
+def test_an_uncertain_window_ends_a_bout():
+    predictions = [
+        make_prediction(label="feeding", start=0, end=2),
+        make_prediction(label="feeding", start=2, end=4, uncertain=True),
+        make_prediction(label="feeding", start=4, end=6),
+    ]
+    assert bout_stats(predictions)["feeding"]["n_bouts"] == 2
+
+
+def test_no_frames_still_report_every_population_key():
+    assert set(population_stats([])) == set(population_stats([(0.0, 3)]))

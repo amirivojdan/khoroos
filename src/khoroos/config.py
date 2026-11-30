@@ -7,14 +7,15 @@ Settings can be overridden by environment variables prefixed with ``KHOROOS_``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # ---------------------------------------------------------------------------
 # Ethogram
@@ -39,8 +40,131 @@ ACTION_CLASSES: tuple[str, ...] = (
     "wing_flapping",
 )
 
+#: File extensions taken for videos when browsing a folder or analysing one.
+VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm", ".mpg", ".mpeg"})
+
 #: Label used when the classifier is not confident enough to commit to a class.
 UNCERTAIN_LABEL = "uncertain"
+
+#: Lowest score a detection preview keeps, so any confidence above it can be shown.
+PREVIEW_SCORE_FLOOR = 0.10
+#: Longest stretch a tracking preview covers. Its frames are held in memory.
+MAX_PREVIEW_SECONDS = 10.0
+
+# ---------------------------------------------------------------------------
+# Action models
+# ---------------------------------------------------------------------------
+
+#: Weight formats an action checkpoint can provide, mapped to the file that holds them.
+#: ``auto`` picks one for the device; see :func:`khoroos.models.registry.action_format`.
+ACTION_FORMAT_FILES: dict[str, str] = {
+    "fp32": "model.safetensors",
+    "fp16": "model.fp16.safetensors",
+    "onnx-fp32": "onnx/model.onnx",
+    "onnx-fp16": "onnx/model_fp16.onnx",
+    "onnx-int8": "onnx/model_int8.onnx",
+    "onnx-q4": "onnx/model_q4.onnx",
+}
+ActionFormat = Literal["auto", "fp32", "fp16", "onnx-fp32", "onnx-fp16", "onnx-int8", "onnx-q4"]
+
+_ALL_FORMATS = tuple(ACTION_FORMAT_FILES)
+
+#: Published action models. Macro-F1 is on the ChickenAct all-farm test set (1,529 clips);
+#: unseen-farm macro-F1 is the mean over five leave-one-farm-out models.
+ACTION_MODELS: dict[str, dict[str, Any]] = {
+    "videomae-small": {
+        "repo": "amirivojdan/khoroos_action_videomae_small",
+        "formats": _ALL_FORMATS,
+        "description": "VideoMAE Small, fully fine-tuned; 16 frames, 224 px",
+        "macro_f1": 0.865,
+        "unseen_farm_macro_f1": 0.616,
+    },
+    "videomae-base": {
+        "repo": "amirivojdan/khoroos_action_videomae_base",
+        "formats": _ALL_FORMATS,
+        "description": "VideoMAE Base, fully fine-tuned; 16 frames, 224 px",
+        "macro_f1": 0.911,
+        "unseen_farm_macro_f1": 0.731,
+    },
+    "videomae-large": {
+        "repo": "amirivojdan/khoroos_action_videomae_large",
+        "formats": _ALL_FORMATS,
+        "description": "VideoMAE Large, fully fine-tuned; 16 frames, 224 px",
+        "macro_f1": 0.921,
+        "unseen_farm_macro_f1": 0.756,
+    },
+}
+DEFAULT_ACTION_MODEL = "videomae-base"
+
+# ---------------------------------------------------------------------------
+# Detectors
+# ---------------------------------------------------------------------------
+
+#: Weight formats a detector checkpoint can provide. The 4-bit action format does not apply:
+#: it quantises the matrix multiplications of transformer layers only, and the detectors are
+#: mostly convolutional.
+DETECTOR_FORMAT_FILES: dict[str, str] = {
+    fmt: path for fmt, path in ACTION_FORMAT_FILES.items() if fmt != "onnx-q4"
+}
+DetectorFormat = Literal["auto", "fp32", "fp16", "onnx-fp32", "onnx-fp16", "onnx-int8"]
+
+_DETECTOR_FORMATS = tuple(DETECTOR_FORMAT_FILES)
+
+#: Published chicken detectors. ``family`` names the network (``yolox`` or ``dfine``). AP is
+#: COCO box AP (IoU 0.50:0.95) on the ChickenDet test set, a commercial house that none of
+#: the models saw in training; ``default_confidence`` was chosen on the validation pens.
+#: ``cpu_format`` is what ``auto`` picks on a CPU with ONNX Runtime (default ``onnx-int8``).
+DETECTOR_MODELS: dict[str, dict[str, Any]] = {
+    "yolox-s": {
+        "family": "yolox",
+        "repo": "amirivojdan/khoroos_detector_yolox_s",
+        "formats": _DETECTOR_FORMATS,
+        "description": "YOLOX-S, 8.9 M parameters; 640x640 input",
+        "default_confidence": 0.70,
+        "ap": 0.791,
+        "ap50": 0.970,
+    },
+    "yolox-m": {
+        "family": "yolox",
+        "repo": "amirivojdan/khoroos_detector_yolox_m",
+        "formats": _DETECTOR_FORMATS,
+        "description": "YOLOX-M, 25.3 M parameters; 640x640 input",
+        "default_confidence": 0.70,
+        "ap": 0.802,
+        "ap50": 0.967,
+    },
+    "yolox-l": {
+        "family": "yolox",
+        "repo": "amirivojdan/khoroos_detector_yolox_l",
+        "formats": _DETECTOR_FORMATS,
+        "description": "YOLOX-L, 54.1 M parameters; 640x640 input",
+        "default_confidence": 0.70,
+        "ap": 0.835,
+        "ap50": 0.971,
+    },
+    **{
+        f"dfine-{size}": {
+            "family": "dfine",
+            "repo": f"amirivojdan/khoroos_detector_dfine_{size}",
+            "formats": _DETECTOR_FORMATS,
+            "description": f"D-FINE-{size.upper()}, {params} M parameters; 640x640 input",
+            "default_confidence": confidence,
+            "ap": ap,
+            "ap50": ap50,
+            "cpu_format": cpu_format,
+        }
+        # On a CPU, INT8 pays off from D-FINE-M up; for N and S the FP32 ONNX model is as
+        # fast (N: faster) and more accurate. Measured on the GB10's 20-core Arm CPU.
+        for size, params, confidence, ap, ap50, cpu_format in (
+            ("n", 3.7, 0.65, 0.778, 0.955, "onnx-fp32"),
+            ("s", 10.2, 0.55, 0.826, 0.957, "onnx-fp32"),
+            ("m", 19.2, 0.55, 0.836, 0.967, "onnx-int8"),
+            ("l", 30.7, 0.65, 0.860, 0.972, "onnx-int8"),
+            ("x", 61.5, 0.55, 0.860, 0.972, "onnx-int8"),
+        )
+    },
+}
+DEFAULT_DETECTOR_MODEL = "dfine-l"
 
 #: Descriptive groupings of related behavior labels.
 BEHAVIOUR_GROUPS: dict[str, tuple[str, ...]] = {
@@ -51,6 +175,49 @@ BEHAVIOUR_GROUPS: dict[str, tuple[str, ...]] = {
     "foraging": ("litter_pecking", "litter_scratching"),
     "other": ("head_scratching", "pooping"),
 }
+
+
+# ---------------------------------------------------------------------------
+# Trackers
+# ---------------------------------------------------------------------------
+
+#: Multi-object trackers. ``sort`` is Khoroos's own SORT tracker; the others come from
+#: Roboflow's ``trackers`` package (Apache-2.0). ``low_confidence`` marks trackers that use
+#: detections below the analysis confidence threshold to keep existing tracks alive.
+TRACKERS: dict[str, dict[str, Any]] = {
+    "sort": {
+        "description": "Khoroos's SORT tracker: Kalman filter and IoU matching",
+        "library_class": None,
+        "low_confidence": False,
+    },
+    "bytetrack": {
+        "description": "ByteTrack: also matches low-confidence boxes to existing tracks",
+        "library_class": "ByteTrackTracker",
+        "low_confidence": True,
+    },
+    "ocsort": {
+        "description": "OC-SORT: corrects the motion model when a lost track is found again",
+        "library_class": "OCSORTTracker",
+        "low_confidence": False,
+    },
+    "botsort": {
+        "description": "BoT-SORT: ByteTrack-style matching with an improved motion model",
+        "library_class": "BoTSORTTracker",
+        "low_confidence": True,
+    },
+    "cbiou": {
+        "description": "C-BIoU: matches with enlarged boxes, for fast or irregular motion",
+        "library_class": "CBIoUTracker",
+        "low_confidence": True,
+    },
+    "mcbyte": {
+        "description": "McByte: ByteTrack-style matching that locks in unambiguous matches",
+        "library_class": "McByteTracker",
+        "low_confidence": True,
+    },
+}
+DEFAULT_TRACKER = "sort"
+TrackerName = Literal["sort", "bytetrack", "ocsort", "botsort", "cbiou", "mcbyte"]
 
 
 def validate_groups(value):
@@ -77,6 +244,62 @@ def validate_groups(value):
 # ---------------------------------------------------------------------------
 
 
+def parse_roi(value: Any) -> tuple[tuple[float, float], ...] | None:
+    """A region of interest as polygon points, from any of the ways it can be written.
+
+    Accepts a polygon, ``"x,y;x,y;x,y"`` or a sequence of ``(x, y)`` pairs, or a rectangle,
+    ``"x1,y1,x2,y2"`` or four numbers, which becomes its four corners. Values are fractions
+    of the frame. Empty means no region. Pure string and float work, so config stays free
+    of numpy.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if ";" in text:
+            value = [point.split(",") for point in text.split(";") if point.strip()]
+        else:
+            value = text.split(",")
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("roi must be x1,y1,x2,y2 or a polygon x,y;x,y;x,y")
+    try:
+        if len(value) == 4 and not any(isinstance(v, (list, tuple)) for v in value):
+            x1, y1, x2, y2 = (float(str(v).strip()) for v in value)
+            if x1 >= x2 or y1 >= y2:
+                raise ValueError("roi must have x1 < x2 and y1 < y2")
+            points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+        else:
+            points = []
+            for point in value:
+                if not isinstance(point, (list, tuple)) or len(point) != 2:
+                    raise ValueError("roi polygon points must each be x,y")
+                points.append((float(str(point[0]).strip()), float(str(point[1]).strip())))
+    except (TypeError, ValueError) as exc:
+        if str(exc).startswith("roi"):
+            raise
+        raise ValueError("roi values must be numbers") from None
+    if len(points) < 3:
+        raise ValueError("roi needs at least three points, or a rectangle x1,y1,x2,y2")
+    if not all(0.0 <= v <= 1.0 for point in points for v in point):
+        raise ValueError("roi values are fractions of the frame and must be within 0 and 1")
+    if polygon_area(points) < 1e-4:
+        raise ValueError("roi must enclose an area")
+    return tuple(points)
+
+
+def polygon_area(points) -> float:
+    """Area of a polygon given as ``(x, y)`` points (shoelace formula)."""
+    total = 0.0
+    for (x1, y1), (x2, y2) in zip(points, [*points[1:], points[0]], strict=True):
+        total += x1 * y2 - x2 * y1
+    return abs(total) / 2
+
+
+def format_roi(points) -> str:
+    """A region as ``x,y;x,y;...``, the form ``--roi`` and the web form take."""
+    return ";".join(f"{x:g},{y:g}" for x, y in points)
+
+
 class AnalysisParams(BaseModel):
     """Parameters controlling a single video analysis run."""
 
@@ -86,7 +309,11 @@ class AnalysisParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # -- detection ---------------------------------------------------------
-    detection_confidence: float = Field(0.30, ge=0.0, le=1.0)
+    #: Detector score threshold. Unset uses the detector's own default (``default_confidence``
+    #: in ``DETECTOR_MODELS``), chosen on validation data: 0.70 for the YOLOX detectors,
+    #: 0.55-0.65 for the D-FINE ones.
+    #: Results record the value actually used.
+    detection_confidence: float | None = Field(None, ge=0.0, le=1.0)
     nms_threshold: float = Field(0.60, ge=0.0, le=1.0)
     box_padding: float = Field(0.10, ge=0.0, le=1.0)
     detection_batch_size: int = Field(16, ge=1)
@@ -94,10 +321,11 @@ class AnalysisParams(BaseModel):
     #: Kalman filter, so this trades tracking precision for throughput.
     detection_stride: int = Field(2, ge=1)
     invalid_boxes: Literal["error", "drop"] = "error"
-    #: Analyse only this rectangle, as ``(x1, y1, x2, y2)`` fractions of width and height.
-    #: Fractions rather than pixels so one setting survives a change of recording
-    #: resolution. None analyses the whole frame.
-    roi: tuple[float, float, float, float] | None = None
+    #: Analyse only this area: a polygon of three or more ``(x, y)`` points, as fractions of
+    #: width and height. A rectangle may be given as ``(x1, y1, x2, y2)`` and is kept as its
+    #: four corners. Fractions rather than pixels so one setting survives a change of
+    #: recording resolution. None analyses the whole frame.
+    roi: tuple[tuple[float, float], ...] | None = None
     #: None uses Settings.behaviour_groups; an empty mapping disables grouping.
     behaviour_groups: dict[str, list[str]] | None = None
 
@@ -111,34 +339,49 @@ class AnalysisParams(BaseModel):
     @field_validator("roi", mode="before")
     @classmethod
     def parse_roi(cls, value):
-        # A CLI flag and an HTTP form both arrive as "x1,y1,x2,y2"; Python and JSON callers
-        # pass a sequence. Pure string and float work, so config stays free of numpy.
-        if value is None or value == "":
-            return None
-        if isinstance(value, str):
-            value = value.split(",")
-        if not isinstance(value, (list, tuple)) or len(value) != 4:
-            raise ValueError("roi must be four values: x1,y1,x2,y2")
-        try:
-            x1, y1, x2, y2 = (float(str(item).strip()) for item in value)
-        except (TypeError, ValueError):
-            raise ValueError("roi values must be numbers") from None
-        if not all(0.0 <= item <= 1.0 for item in (x1, y1, x2, y2)):
-            raise ValueError("roi values are fractions of the frame and must be within 0 and 1")
-        if x1 >= x2 or y1 >= y2:
-            raise ValueError("roi must have x1 < x2 and y1 < y2")
-        return (x1, y1, x2, y2)
+        return parse_roi(value)
 
     # -- tracking ----------------------------------------------------------
+    #: Tracker (``khoroos.config.TRACKERS``): ``sort`` or one from the ``trackers`` package.
+    tracker: TrackerName = DEFAULT_TRACKER
+    #: Minimum IoU to match a detection to a track. Used by ``sort``; the other trackers
+    #: keep their own published thresholds unless ``tracker_options`` sets them.
     track_iou_threshold: float = Field(0.30, ge=0.0, le=1.0)
-    track_max_age: int = Field(15, ge=1, description="Frames a track survives without detections.")
+    #: How long a track survives without detections before it is closed. In seconds, so the
+    #: tracker behaves the same at any frame rate; 0.6 s is 15 frames at 25 fps.
+    track_max_age_seconds: float = Field(0.6, gt=0.0)
+    #: The same in video frames. Unset derives it from ``track_max_age_seconds`` and the
+    #: video's frame rate, and results record the value used; set, it wins.
+    track_max_age: int | None = Field(None, ge=1)
     track_min_hits: int = Field(3, ge=1, description="Detections before a track is confirmed.")
+    #: Lowest detector score passed to trackers that use low-confidence boxes (ByteTrack,
+    #: BoT-SORT, C-BIoU, McByte). Such boxes only extend existing tracks; bird counts and
+    #: new tracks still use ``detection_confidence``.
+    track_low_confidence: float = Field(0.10, ge=0.0, le=1.0)
+    #: Extra keyword arguments for a ``trackers`` package tracker, for example
+    #: ``{"minimum_iou_threshold": 0.2}``. Ignored by ``sort``.
+    tracker_options: dict[str, Any] | None = None
+
+    @field_validator("tracker_options", mode="before")
+    @classmethod
+    def parse_tracker_options(cls, value):
+        # CLI --set and web form values arrive as JSON text.
+        if isinstance(value, str):
+            value = json.loads(value) if value.strip() else None
+        if value is not None and not isinstance(value, dict):
+            raise ValueError("tracker_options must be a JSON object of keyword arguments")
+        return value
 
     # -- tracklet windows --------------------------------------------------
     window_seconds: float = Field(2.0, gt=0.0)
     stride_seconds: float = Field(1.0, gt=0.0)
+    #: Fraction of a window's detector frames on which the track's bird was detected. Frames
+    #: between detections are filled in for the crop, but they are not evidence of the bird.
     min_window_coverage: float = Field(
-        0.6, ge=0.0, le=1.0, description="Fraction of window frames a track must be present for."
+        0.6,
+        ge=0.0,
+        le=1.0,
+        description="Fraction of the window's detector frames the bird must be detected on.",
     )
     #: Stability gates ported from the dataset-generation cropper.
     stability_min_iou: float = Field(0.50, ge=0.0, le=1.0)
@@ -193,10 +436,22 @@ class AnalysisParams(BaseModel):
                 raise ValueError("action_classes must be unique and exclude 'uncertain'")
         return value
 
+    def track_max_age_frames(self, fps: float | None = None) -> int:
+        """``track_max_age`` if set, else ``track_max_age_seconds`` at ``fps``.
+
+        Without a frame rate (a tracker built outside an analysis), 25 fps is assumed. An
+        analysis converts it at the video's own rate before building the tracker.
+        """
+        if self.track_max_age is not None:
+            return self.track_max_age
+        return max(1, math.ceil(self.track_max_age_seconds * (fps or 25.0) - 1e-6))
+
     def describe(self) -> str:
-        region = "" if self.roi is None else " roi=" + ",".join(f"{v:g}" for v in self.roi)
+        region = "" if self.roi is None else " roi=" + format_roi(self.roi)
         return (
-            f"conf={self.detection_confidence} stride={self.detection_stride} "
+            f"conf={self.detection_confidence or 'detector default'} "
+            f"stride={self.detection_stride} "
+            f"tracker={self.tracker} "
             f"window={self.window_seconds}s/{self.stride_seconds}s "
             f"min_conf={self.min_confidence}{region}"
         )
@@ -340,12 +595,65 @@ class Settings(BaseSettings):
     detector_path: Path | None = None
     action_path: Path | None = None
 
-    detector_repo: str = "amirivojdan/chicken_rtdetrv2"
-    action_repo: str = "amirivojdan/chicken_vjepa2_action"
+    #: Which published detector to use; see ``DETECTOR_MODELS``.
+    detector_model: str = DEFAULT_DETECTOR_MODEL
+    #: Weight format of the detector, chosen like ``action_format``.
+    detector_format: DetectorFormat = "auto"
+    #: A custom detector repository. When set it replaces ``detector_model``'s repository.
+    detector_repo: str | None = None
+
+    #: Which published action model to use; see ``ACTION_MODELS``.
+    action_model: str = DEFAULT_ACTION_MODEL
+    #: Weight format of the action model. ``auto`` uses FP16 on CUDA, ONNX INT8 on CPUs when
+    #: ONNX Runtime is installed, and FP32 otherwise, among the formats the model provides.
+    action_format: ActionFormat = "auto"
+    #: A custom action repository. When set it replaces ``action_model``'s repository.
+    action_repo: str | None = None
+
+    @field_validator("action_model")
+    @classmethod
+    def validate_action_model(cls, value):
+        if value not in ACTION_MODELS:
+            raise ValueError(f"action_model must be one of: {', '.join(ACTION_MODELS)}")
+        return value
+
+    @field_validator("detector_model")
+    @classmethod
+    def validate_detector_model(cls, value):
+        if value not in DETECTOR_MODELS:
+            raise ValueError(f"detector_model must be one of: {', '.join(DETECTOR_MODELS)}")
+        return value
+
+    @field_validator("action_repo", "detector_repo", mode="before")
+    @classmethod
+    def blank_repo_is_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @property
+    def resolved_action_repo(self) -> str:
+        """The Hub repository the action model comes from."""
+        return self.action_repo or ACTION_MODELS[self.action_model]["repo"]
+
+    @property
+    def resolved_detector_repo(self) -> str:
+        """The Hub repository the detector comes from."""
+        return self.detector_repo or DETECTOR_MODELS[self.detector_model]["repo"]
 
     #: Web UI.
     host: str = "127.0.0.1"
     port: int = Field(8000, ge=1, le=65535)
+    #: Further names the web interface answers to, such as the machine's network name or a
+    #: reverse proxy's public name; ``KHOROOS_ALLOWED_HOSTS`` takes them comma-separated.
+    #: ``*`` accepts any name. See :mod:`khoroos.web.security`.
+    allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    @field_validator("allowed_hosts", mode="before")
+    @classmethod
+    def split_hosts(cls, value):
+        if isinstance(value, str):
+            value = [name.strip() for name in value.split(",")]
+        return [name for name in value if name and name.strip()]
+
     max_upload_mb: int = 4096
     job_ttl_hours: float = 24.0
 

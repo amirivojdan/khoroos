@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from khoroos.config import Settings, get_settings
-from khoroos.interfaces import Detector, VideoClassifier, component_name
+from khoroos.interfaces import Detector, VideoClassifier, component_name, default_confidence
 
 if TYPE_CHECKING:
     import torch
@@ -149,6 +149,10 @@ class _Parallel:
 class ParallelDetector(_Parallel, Detector):
     """A detector replicated across devices; each batch of frames becomes one share each."""
 
+    @property
+    def default_confidence(self) -> float:
+        return default_confidence(self.pool.primary)
+
     def detect(
         self,
         images,
@@ -198,16 +202,27 @@ class ParallelClassifier(_Parallel, VideoClassifier):
 
 
 def build_detector(settings: Settings | None = None, devices: Sequence[str] | None = None):
-    """Load the detector on each configured device, parallel only when there are several."""
-    from khoroos.models.detector import ChickenDetector
+    """Load the configured detector on each device, parallel only when there are several."""
+    from khoroos.models.detector import load_detector
+    from khoroos.models.registry import detector_format
 
-    return _build(ChickenDetector, ParallelDetector, settings, devices)
+    settings = settings or get_settings()
+    devices = list(devices) if devices else settings.resolved_devices()
+    # As for the action model: one format for every replica, decided for the first device.
+    settings = settings.with_overrides(detector_format=detector_format(settings, devices[0]))
+    return _build(load_detector, ParallelDetector, settings, devices)
 
 
 def build_recognizer(settings: Settings | None = None, devices: Sequence[str] | None = None):
     """Load the action model on each configured device, parallel only when several."""
     from khoroos.models.action import ActionRecognizer
+    from khoroos.models.registry import action_format
 
+    settings = settings or get_settings()
+    devices = list(devices) if devices else settings.resolved_devices()
+    # Replicas have to run the same weights, so an ``auto`` format is decided once, for
+    # the first device, rather than separately by each replica.
+    settings = settings.with_overrides(action_format=action_format(settings, devices[0]))
     return _build(ActionRecognizer, ParallelClassifier, settings, devices)
 
 

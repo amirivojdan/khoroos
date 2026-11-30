@@ -10,6 +10,7 @@ import logging
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -23,11 +24,19 @@ from khoroos.config import (
     get_settings,
     params_for_preset,
 )
-from khoroos.interfaces import Detector, VideoClassifier, VideoReader, component_name, model_card
+from khoroos.interfaces import (
+    Detector,
+    VideoClassifier,
+    VideoReader,
+    component_name,
+    default_confidence,
+    model_card,
+)
 from khoroos.models.card import per_class_f1, per_class_support
 from khoroos.models.selection import SelectedClasses
 from khoroos.pipeline.classification import classify_batch
 from khoroos.pipeline.components import PipelineComponents
+from khoroos.pipeline.provenance import run_provenance
 from khoroos.pipeline.types import (
     ActionPrediction,
     AnalysisResult,
@@ -75,7 +84,12 @@ class CancelledError(RuntimeError):
 
 
 class VideoAnalyzer:
-    """Holds the loaded models so repeated analyses do not reload 1.7 GB of weights."""
+    """Holds the loaded models so repeated analyses do not reload their weights.
+
+    ``action_model`` and ``action_format`` choose the behaviour model and its weight format
+    (see ``khoroos.ACTION_MODELS``), and ``detector_model`` and ``detector_format`` the
+    detector (see ``khoroos.DETECTOR_MODELS``); they override the same fields of ``settings``.
+    """
 
     def __init__(
         self,
@@ -83,8 +97,28 @@ class VideoAnalyzer:
         detector: Detector | None = None,
         recognizer: VideoClassifier | None = None,
         components: PipelineComponents | None = None,
+        *,
+        action_model: str | None = None,
+        action_format: str | None = None,
+        detector_model: str | None = None,
+        detector_format: str | None = None,
     ) -> None:
-        self.settings = settings or get_settings()
+        if recognizer is not None and (action_model or action_format):
+            raise ValueError(
+                "action_model and action_format select a built-in model; they cannot be "
+                "combined with an injected recognizer."
+            )
+        if detector is not None and (detector_model or detector_format):
+            raise ValueError(
+                "detector_model and detector_format select a built-in detector; they cannot "
+                "be combined with an injected detector."
+            )
+        self.settings = (settings or get_settings()).with_overrides(
+            action_model=action_model,
+            action_format=action_format,
+            detector_model=detector_model,
+            detector_format=detector_format,
+        )
         self._detector = detector
         self._recognizer = recognizer
         self.components = components or PipelineComponents()
@@ -146,6 +180,36 @@ class VideoAnalyzer:
             detector=self._detector,
         )
 
+    # -- previews -----------------------------------------------------------
+
+    def preview_detections(
+        self,
+        video_path: str | Path,
+        seconds: float | None = None,
+        params: AnalysisParams | None = None,
+        preset: str = "balanced",
+    ):
+        """Detect birds in one frame; see :func:`khoroos.pipeline.preview.preview_detections`."""
+        from khoroos.pipeline.preview import preview_detections
+
+        return preview_detections(self, video_path, seconds, params, preset)
+
+    def preview_tracking(
+        self,
+        video_path: str | Path,
+        start_seconds: float = 0.0,
+        duration_seconds: float = 5.0,
+        params: AnalysisParams | None = None,
+        preset: str = "balanced",
+        frame_width: int | None = 800,
+    ):
+        """Detect and track a few seconds; see :func:`khoroos.pipeline.preview.preview_tracking`."""
+        from khoroos.pipeline.preview import preview_tracking
+
+        return preview_tracking(
+            self, video_path, start_seconds, duration_seconds, params, preset, frame_width
+        )
+
     # -- main entry points -------------------------------------------------
 
     def analyze(
@@ -193,6 +257,11 @@ class VideoAnalyzer:
         """Coordinate stages for an open source; iter_analyze owns its lifetime."""
         started = time.perf_counter()
         warnings: list[str] = []
+        if params.detection_confidence is None:
+            # Resolved here, so results record the threshold that was actually used.
+            params = params.model_copy(
+                update={"detection_confidence": default_confidence(self.detector)}
+            )
 
         def check_cancel() -> None:
             if should_cancel is not None and should_cancel():
@@ -234,7 +303,9 @@ class VideoAnalyzer:
         )
 
         # -- 2. detect + 3. track -------------------------------------------
+        params = resolve_track_max_age(params, info.fps)
         tracker = self.components.tracker_factory(params)
+        detect_threshold = detection_threshold(tracker, params)
         frame_counts: list[tuple[float, int]] = []
         dropped_boxes = 0
         # The detector still sees the whole frame at the scale it was trained on; the region
@@ -255,21 +326,17 @@ class VideoAnalyzer:
             check_cancel()
             detections = self.detector.detect(
                 frames,
-                confidence_threshold=params.detection_confidence,
+                confidence_threshold=detect_threshold,
                 nms_threshold=params.nms_threshold,
                 box_padding=params.box_padding,
             )
             for frame_index, raw in zip(indices, detections, strict=True):
-                detected = Detections.coerce(raw, invalid_boxes=params.invalid_boxes)
-                dropped_boxes += detected.dropped_count
-                boxes, scores = detected
-                if region is not None:
-                    keep = inside_roi(boxes, region)
-                    outside_region += int((~keep).sum())
-                    boxes, scores = boxes[keep], scores[keep]
+                frame = screen_detections(raw, params, region)
+                dropped_boxes += frame.dropped
+                outside_region += frame.outside
                 t = source.time_of(frame_index)
-                frame_counts.append((t, len(boxes)))
-                tracker.update(frame_index, t, boxes, scores)
+                frame_counts.append((t, int(frame.confident.sum())))
+                tracker.update(frame_index, t, frame.boxes, frame.scores)
 
             done += len(indices)
             elapsed = time.perf_counter() - detect_started
@@ -285,19 +352,17 @@ class VideoAnalyzer:
                 eta_s=round(eta, 1) if eta else None,
             )
 
+        summary: dict[str, Any] = {"track_max_age_frames": params.track_max_age}
         if dropped_boxes:
             warnings.append(f"Dropped {dropped_boxes} invalid detection boxes.")
         if region is not None:
             kept = sum(count for _, count in frame_counts)
+            summary["detections_in_region"] = kept
+            summary["detections_outside_region"] = outside_region
             if not kept:
                 warnings.append(
                     "No detections fell inside the region of interest; check that it covers "
                     "the part of the frame the birds are in."
-                )
-            else:
-                warnings.append(
-                    f"Region of interest kept {kept} detections and ignored {outside_region} "
-                    "outside it."
                 )
 
         yield progress("track", 0.5, "Linking detections into tracks")
@@ -310,6 +375,8 @@ class VideoAnalyzer:
         yield progress("clips", 0.0, "Selecting stable clips")
         tracklets: list[Tracklet] = []
         reject_totals: dict[str, int] = {}
+        # Why each track long enough for a clip got none: the reason most of its windows failed.
+        unclipped: dict[str, int] = {}
         for i, track in enumerate(tracks):
             check_cancel()
             built, rejects = self.components.tracklet_builder(
@@ -318,21 +385,38 @@ class VideoAnalyzer:
             tracklets.extend(built)
             for key, value in rejects.items():
                 reject_totals[key] = reject_totals.get(key, 0) + value
+            if not built and any(rejects.values()):
+                reason = max(rejects, key=lambda key: rejects[key])
+                unclipped[reason] = unclipped.get(reason, 0) + 1
             if i % 10 == 0:
                 yield progress("clips", (i + 1) / max(1, len(tracks)), "Selecting stable clips")
 
         total_windows = len(tracklets) + sum(reject_totals.values())
+        summary["clips_accepted"] = len(tracklets)
+        summary["clips_rejected"] = reject_totals
         if total_windows:
             reject_share = sum(reject_totals.values()) / total_windows
             if reject_share > 0.5:
+                reasons = ", ".join(
+                    f"{count} {reason}"
+                    for reason, count in sorted(reject_totals.items(), key=lambda kv: -kv[1])
+                    if count
+                )
                 warnings.append(
                     f"{reject_share:.0%} of candidate clips were rejected as unstable or "
-                    f"outside the crop geometry limits ({reject_totals})."
+                    f"outside the crop geometry limits ({reasons})."
                 )
+        clipped = len({t.track_id for t in tracklets})
+        eligible = clipped + sum(unclipped.values())
+        summary["tracks"] = len(tracks)
+        summary["tracks_classified"] = clipped
+        summary["tracks_without_clips"] = unclipped
         if not tracklets:
             warnings.append(
                 "No clips passed the stability and size gates; no actions were classified."
             )
+        elif eligible and clipped < 0.5 * eligible:
+            warnings.append(_unclassified_warning(clipped, eligible, unclipped, params))
         yield progress(
             "clips",
             1.0,
@@ -407,16 +491,14 @@ class VideoAnalyzer:
             behaviour_groups=groups,
             bin_seconds=_pick_bin_seconds(analyzed_info.duration_seconds),
         )
-        if tracker.lost_track_count:
-            warnings.append(
-                f"{tracker.lost_track_count} confirmed tracks were lost; "
-                "later detections may receive new IDs. "
-                "Track IDs do not necessarily correspond to unique animals."
-            )
+        # Nearly every flock video loses some tracks, as birds leave the view or are hidden,
+        # so the count is a figure of the run, not a warning; see the outputs guide.
+        summary["lost_tracks"] = int(tracker.lost_track_count)
 
         result = AnalysisResult(
             video=analyzed_info,
-            params=params.model_dump() | {
+            params=params.model_dump()
+            | {
                 "behaviour_groups": groups,
                 "tracklet_exports": tracklet_exporter.directories,
             },
@@ -425,6 +507,10 @@ class VideoAnalyzer:
             predictions=predictions,
             metrics=metrics,
             warnings=warnings,
+            summary=summary,
+            provenance=run_provenance(
+                self.settings, self.detector, self.recognizer if tracklets else None
+            ),
             frame_counts=frame_counts,
             runtime_seconds=time.perf_counter() - started,
         )
@@ -433,29 +519,152 @@ class VideoAnalyzer:
         yield result
 
 
-def roi_pixels(roi: tuple[float, float, float, float], width: int, height: int):
-    """Turn fractional ``(x1, y1, x2, y2)`` into pixel bounds for a frame of this size."""
-    x1, y1, x2, y2 = roi
-    return (x1 * width, y1 * height, x2 * width, y2 * height)
+#: Why a track got no clip, as "N birds ..." would end.
+_REASONS = {
+    "geometry": "were outside the crop size limits, usually smaller than min_crop_size ({size} px)",
+    "unstable": "moved too unsteadily",
+    "coverage": "were too often undetected",
+    "short": "were seen too briefly",
+}
 
 
-def inside_roi(boxes: np.ndarray, bounds) -> np.ndarray:
-    """Mask of boxes whose centre lies within ``bounds``.
+def _unclassified_warning(
+    clipped: int, eligible: int, unclipped: dict[str, int], params: AnalysisParams
+) -> str:
+    """Say that the behaviour statistics cover only some of the tracked birds, and why."""
+    reasons = "; ".join(
+        f"{count} {_REASONS.get(reason, reason).format(size=params.min_crop_size)}"
+        for reason, count in sorted(unclipped.items(), key=lambda kv: -kv[1])
+    )
+    return (
+        f"Only {clipped} of the {eligible} birds tracked long enough for a clip had one "
+        f"classified, so the behaviour "
+        f"statistics describe those {clipped}; the heat map of all bird-time shows every "
+        f"tracked bird. Of the others, {reasons}."
+    )
+
+
+def resolve_track_max_age(params: AnalysisParams, fps: float) -> AnalysisParams:
+    """``params`` with ``track_max_age`` in this video's frames, if it was not set directly.
+
+    The tracker's memory is configured in seconds (``track_max_age_seconds``) so that it
+    means the same at any frame rate; trackers count frames, so it is converted here, once
+    the frame rate is known. Results record the frames used.
+    """
+    if params.track_max_age is not None:
+        return params
+    return params.model_copy(update={"track_max_age": params.track_max_age_frames(fps)})
+
+
+def detection_threshold(tracker: object, params: AnalysisParams) -> float:
+    """The score down to which the detector runs for this tracker.
+
+    Trackers such as ByteTrack also use boxes below the confidence threshold to keep
+    existing tracks alive. The detector then runs at the tracker's floor; bird counts and the
+    region-of-interest summary still count only confident detections.
+    """
+    assert params.detection_confidence is not None, "resolve the detector's default first"
+    floor = getattr(tracker, "detection_floor", None)
+    return params.detection_confidence if floor is None else min(floor, params.detection_confidence)
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenedDetections:
+    """One frame's detections after the analysis's own checks.
+
+    ``boxes`` and ``scores`` are what the tracker receives: every box the detector returned
+    whose centre lies in the region of interest. ``confident`` marks those that reach the
+    detection confidence and so count as birds. ``dropped`` counts invalid boxes removed and
+    ``outside`` confident boxes removed for lying outside the region.
+    """
+
+    boxes: np.ndarray
+    scores: np.ndarray
+    confident: np.ndarray
+    dropped: int = 0
+    outside: int = 0
+
+
+def screen_detections(
+    raw: object,
+    params: AnalysisParams,
+    region: np.ndarray | None,
+) -> ScreenedDetections:
+    """Validate one frame's detector output and keep the boxes inside ``region``.
+
+    ``region`` is the region of interest as a pixel polygon (:func:`roi_pixels`), or None.
+    """
+    detected = Detections.coerce(raw, invalid_boxes=params.invalid_boxes)
+    boxes, scores = detected
+    confident = scores >= params.detection_confidence
+    outside = 0
+    if region is not None:
+        keep = inside_roi(boxes, region)
+        outside = int((~keep & confident).sum())
+        boxes, scores, confident = boxes[keep], scores[keep], confident[keep]
+    return ScreenedDetections(boxes, scores, confident, detected.dropped_count, outside)
+
+
+def roi_pixels(roi, width: int, height: int) -> np.ndarray:
+    """The region's polygon in pixels, ``(N, 2)``, for a frame of this size.
+
+    ``roi`` is a polygon of fractional ``(x, y)`` points, or a rectangle ``(x1, y1, x2, y2)``.
+    """
+    from khoroos.config import parse_roi
+
+    points = np.asarray(parse_roi(roi), dtype=np.float64)
+    return points * np.array([width, height], dtype=np.float64)
+
+
+def inside_roi(boxes: np.ndarray, region) -> np.ndarray:
+    """Mask of boxes whose centre lies within ``region``, a pixel polygon ``(N, 2)``.
 
     Centre-inside rather than any-overlap: a bird on the boundary belongs to whichever side
     it is mostly on, and its membership does not flicker as the box grows and shrinks
-    between frames — which it would if a single overlapping pixel were enough.
+    between frames — which it would if a single overlapping pixel were enough. A centre on
+    the boundary counts as inside. Pixel bounds ``(x1, y1, x2, y2)`` are accepted too.
     """
     if len(boxes) == 0:
         return np.zeros(0, dtype=bool)
-    x1, y1, x2, y2 = bounds
-    centres_x = (boxes[:, 0] + boxes[:, 2]) / 2.0
-    centres_y = (boxes[:, 1] + boxes[:, 3]) / 2.0
-    return (centres_x >= x1) & (centres_x <= x2) & (centres_y >= y1) & (centres_y <= y2)
+    polygon = np.asarray(region, dtype=np.float64)
+    if polygon.shape == (4,):
+        x1, y1, x2, y2 = polygon
+        polygon = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+    centres = np.stack(
+        [(boxes[:, 0] + boxes[:, 2]) / 2.0, (boxes[:, 1] + boxes[:, 3]) / 2.0], axis=1
+    ).astype(np.float64)
+    return points_in_polygon(centres, polygon)
+
+
+def points_in_polygon(points: np.ndarray, polygon: np.ndarray) -> np.ndarray:
+    """Mask of ``(M, 2)`` points inside or on the edge of an ``(N, 2)`` polygon (even-odd)."""
+    x, y = points[:, 0:1], points[:, 1:2]
+    ax, ay = polygon[:, 0], polygon[:, 1]
+    bx, by = np.roll(ax, -1), np.roll(ay, -1)
+    # A ray to the right crosses an edge whose ends lie on either side of the point's y.
+    straddles = (ay > y) != (by > y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        crossing_x = ax + (y - ay) * (bx - ax) / (by - ay)
+    inside = (straddles & (x < crossing_x)).sum(axis=1) % 2 == 1
+    # On an edge: collinear with it and within its extent.
+    cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+    scale = np.hypot(bx - ax, by - ay)
+    within = (
+        (x >= np.minimum(ax, bx) - 1e-9)
+        & (x <= np.maximum(ax, bx) + 1e-9)
+        & (y >= np.minimum(ay, by) - 1e-9)
+        & (y <= np.maximum(ay, by) + 1e-9)
+    )
+    on_edge = (np.abs(cross) <= 1e-9 * np.maximum(scale, 1.0)) & within
+    return inside | on_edge.any(axis=1)
 
 
 def _pick_bin_seconds(duration: float) -> float:
-    """Keep the timeline around 100-200 bins regardless of video length."""
+    """Timeline bin length: at most 120 bins up to an hour, minute bins beyond.
+
+    1 s bins up to a minute (up to 60 bins), 5 s up to ten minutes (120), 30 s up to an hour
+    (120), and 60 s for longer recordings, so 60 bins per hour of video.
+    """
     if duration <= 60:
         return 1.0
     if duration <= 600:
@@ -475,14 +684,43 @@ def analyze_video(
     detector: Detector | None = None,
     recognizer: VideoClassifier | None = None,
     components: PipelineComponents | None = None,
+    action_model: str | None = None,
+    action_format: str | None = None,
+    detector_model: str | None = None,
+    detector_format: str | None = None,
 ) -> AnalysisResult:
-    """Convenience wrapper: analyse one video with freshly loaded models."""
+    """Convenience wrapper: analyse one video with freshly loaded models, then release them.
+
+    ``action_model`` (for example ``"videomae-base"``) and ``action_format`` (for example
+    ``"onnx-int8"``) choose the behaviour model; see ``khoroos.ACTION_MODELS``.
+    ``detector_model`` (for example ``"yolox-l"``) and ``detector_format`` choose the
+    detector; see ``khoroos.DETECTOR_MODELS``.
+    """
     analyzer = VideoAnalyzer(
-        settings=settings, detector=detector, recognizer=recognizer, components=components
+        settings=settings,
+        detector=detector,
+        recognizer=recognizer,
+        components=components,
+        action_model=action_model,
+        action_format=action_format,
+        detector_model=detector_model,
+        detector_format=detector_format,
     )
-    return analyzer.analyze(
-        video_path,
-        params=params,
-        preset=preset,
-        on_progress=on_progress,
-    )
+    try:
+        return analyzer.analyze(
+            video_path,
+            params=params,
+            preset=preset,
+            on_progress=on_progress,
+        )
+    finally:
+        # Release the models this call loaded, and the worker threads a multi-device model
+        # holds; models the caller passed in remain the caller's to close.
+        owned = (
+            analyzer._detector if detector is None else None,
+            analyzer._recognizer if recognizer is None else None,
+        )
+        for model in owned:
+            close = getattr(model, "close", None)
+            if close is not None:
+                close()

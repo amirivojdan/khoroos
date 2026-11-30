@@ -17,8 +17,8 @@ python -m pip install "khoroos[web]"
 
 For a source installation, see [Development](development.md).
 
-The default [detector](https://huggingface.co/amirivojdan/chicken_rtdetrv2) and
-[action classifier](https://huggingface.co/amirivojdan/chicken_vjepa2_action) are public.
+The default [detector](https://huggingface.co/amirivojdan/khoroos_detector_dfine_l) and
+[action classifier](https://huggingface.co/amirivojdan/khoroos_action_videomae_base) are public.
 Download the weights before your first analysis; no login is required:
 
 ```bash
@@ -26,8 +26,13 @@ khoroos models download
 khoroos models status
 ```
 
-Downloads are cached per repository and reused offline. Old notebook checkpoint folders
-are not searched.
+Downloads are cached per repository and reused offline.
+
+Other action models, and smaller formats such as FP16 and INT8 ONNX, are described in
+[action models and formats](guide/configuration.md#action-models-and-formats); the YOLOX and
+D-FINE detectors in [detectors and formats](guide/configuration.md#detectors-and-formats).
+On CPU-only machines, D-FINE-N (FP32 ONNX) and VideoMAE Small (INT8 ONNX) are the lightest
+option.
 
 ## Verify the environment
 
@@ -48,8 +53,9 @@ khoroos analyze farm.mp4 --output results/ --max-seconds 60
 ```
 
 The default `balanced` preset detects on every second frame and classifies overlapping
-two-second windows. When the run finishes, open `results/metrics.json` for the summary and
-`results/predictions.csv` for one row per classified window.
+two-second windows. When the run finishes, open `results/metrics.json` for the summary,
+`results/predictions.csv` for one row per classified window, and `results/heatmap.png` for
+where the birds spent their time.
 
 ## Next steps
 

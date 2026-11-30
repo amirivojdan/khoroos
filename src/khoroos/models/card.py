@@ -1,7 +1,7 @@
 """Model card: held-out reliability figures shown next to every prediction.
 
-The action model is a frozen-encoder linear probe trained on an imbalanced dataset, so a
-raw class label alone over-states certainty. When a ``model_card.json`` sits beside the
+The action models are trained on an imbalanced dataset, so a raw class label alone
+over-states certainty. When a ``model_card.json`` sits beside the
 checkpoint, its per-class F1 and support are surfaced in the UI as descriptive evaluation metadata.
 """
 

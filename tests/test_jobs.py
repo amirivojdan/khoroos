@@ -38,7 +38,7 @@ def test_active_job_cannot_be_deleted(manager, tmp_path):
 def test_expiry_deletes_managed_uploads_and_artifacts(manager):
     source = manager.settings.jobs_dir / "upload.mp4"
     source.write_bytes(b"video")
-    job = manager.create_job(source, source.name, AnalysisParams())
+    job = manager.create_job(source, source.name, AnalysisParams(), owns_video=True)
     directory = manager.job_dir(job.job_id)
     (directory / "result.json").write_text("{}")
     manager.cancel(job.job_id)
@@ -335,3 +335,196 @@ def test_worker_can_request_shutdown_without_joining_itself(tmp_path, monkeypatc
         assert job.state == JobState.COMPLETED, job.error
     finally:
         manager.close()
+
+
+# ---------------------------------------------------------------------------
+# Detector choice, previews and staged videos
+# ---------------------------------------------------------------------------
+
+
+def test_jobs_reload_the_runner_only_when_the_detector_changes(manager, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from khoroos.pipeline import runner
+
+    constructed = []
+
+    class RecordingRunner:
+        def __init__(self, settings):
+            self.settings = settings
+            constructed.append(settings.detector_model)
+
+        def run(self, *args, **kwargs):
+            return SimpleNamespace(result=None, overlay=None, export_error=None)
+
+    monkeypatch.setattr(runner, "AnalysisRunner", RecordingRunner)
+    for model in (None, "dfine-l", "yolox-s", "yolox-s", None):
+        job = manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams(), detector_model=model)
+        manager._process(job)
+        assert job.state == JobState.COMPLETED, job.error
+        assert job.status_dict()["detector_model"] == model
+    # None is the server's own detector, the default dfine-l.
+    assert constructed == ["dfine-l", "yolox-s", "dfine-l"]
+
+
+def test_an_unknown_detector_is_refused(manager, tmp_path):
+    with pytest.raises(ValueError, match="detector_model"):
+        manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams(), detector_model="nope")
+
+
+def test_an_injected_runner_cannot_switch_detectors(manager, stub_runner, tmp_path):
+    manager.runner = stub_runner
+    job = manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams(), detector_model="yolox-s")
+    manager._process(job)
+    assert job.state == JobState.FAILED
+    assert "cannot switch detectors" in job.error
+
+
+def test_previews_run_on_the_worker_with_its_analyzer(tmp_path, stub_runner):
+    manager = JobManager(Settings(cache_dir=tmp_path / "cache", device="cpu"), runner=stub_runner)
+    try:
+        import threading
+
+        seen = []
+
+        def work(analyzer):
+            seen.append((analyzer, threading.current_thread().name))
+            return 42
+
+        assert manager.run_preview(work, timeout=30) == 42
+        assert seen == [(stub_runner.analyzer, "khoroos-worker")]
+
+        def fail(analyzer):
+            raise ValueError("bad frame")
+
+        with pytest.raises(ValueError, match="bad frame"):
+            manager.run_preview(fail, timeout=30)
+    finally:
+        manager.close()
+
+
+def test_previews_are_refused_while_an_analysis_is_queued(manager, tmp_path):
+    from khoroos.pipeline.jobs import WorkerBusyError
+
+    job = manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams())
+    with pytest.raises(WorkerBusyError):
+        manager.run_preview(lambda analyzer: None, timeout=1)
+    manager.cancel(job.job_id)
+    assert not manager.busy()
+
+
+def test_closing_cancels_previews_that_have_not_started(manager):
+    from concurrent.futures import CancelledError
+
+    # The fixture's worker never runs, so the preview stays queued until close().
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(manager.run_preview, lambda analyzer: None)
+        while not manager._tasks:
+            pass
+        manager.close()
+        with pytest.raises(CancelledError):
+            waiting.result(timeout=10)
+
+
+def test_staged_uploads_outlive_their_jobs_until_unused(manager, synthetic_video):
+    import shutil
+
+    path = manager.new_staged_path("clip.mp4")
+    shutil.copy(synthetic_video, path)
+    video = manager.stage_video(path, "clip.mp4", owned=True)
+    assert video.info["num_frames"] == 100 and video.to_dict()["name"] == "clip.mp4"
+    assert manager.staged_video(video.video_id) is video
+
+    jobs = [manager.create_job(path, "clip.mp4", AnalysisParams()) for _ in range(2)]
+    for job in jobs:
+        manager.cancel(job.job_id)
+    assert manager.delete(jobs[0].job_id)
+    assert path.exists(), "still staged and used by the second job"
+    assert manager.discard_video(video.video_id)
+    assert path.exists(), "still used by the second job"
+    assert manager.staged_video(video.video_id) is None
+    assert manager.delete(jobs[1].job_id)
+    assert not path.parent.exists()
+
+
+def test_a_video_on_the_server_is_never_deleted(manager, synthetic_video):
+    video = manager.stage_video(synthetic_video, synthetic_video.name, owned=False)
+    job = manager.create_job(synthetic_video, synthetic_video.name, AnalysisParams())
+    manager.cancel(job.job_id)
+    manager.delete(job.job_id)
+    manager.discard_video(video.video_id)
+    assert synthetic_video.exists()
+
+
+def test_unused_staged_videos_expire(manager, synthetic_video):
+    import shutil
+
+    path = manager.new_staged_path("clip.mp4")
+    shutil.copy(synthetic_video, path)
+    video = manager.stage_video(path, "clip.mp4", owned=True)
+    manager.cleanup_expired()
+    assert manager.staged_video(video.video_id) is video
+    video.last_used = 0
+    manager.cleanup_expired()
+    assert manager.staged_video(video.video_id) is None
+    assert not path.exists()
+
+
+def test_an_undecodable_upload_is_removed(manager, tmp_path):
+    from khoroos.video.reader import VideoReadError
+
+    path = manager.new_staged_path("broken.mp4")
+    path.write_bytes(b"not a video")
+    with pytest.raises(VideoReadError):
+        manager.stage_video(path, "broken.mp4", owned=True)
+    assert not path.parent.exists()
+
+
+def test_jobs_reload_the_runner_when_the_behaviour_model_changes(manager, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from khoroos.pipeline import runner
+
+    constructed = []
+
+    class RecordingRunner:
+        def __init__(self, settings):
+            self.settings = settings
+            constructed.append((settings.detector_model, settings.action_model))
+
+        def run(self, *args, **kwargs):
+            return SimpleNamespace(result=None, overlay=None, export_error=None)
+
+    monkeypatch.setattr(runner, "AnalysisRunner", RecordingRunner)
+    for action in (None, "videomae-base", "videomae-small", "videomae-small"):
+        job = manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams(), action_model=action)
+        manager._process(job)
+        assert job.state == JobState.COMPLETED, job.error
+        status = job.status_dict()
+        assert status["action_model"] == action and status["tracker"] == "sort"
+    assert constructed == [("dfine-l", "videomae-base"), ("dfine-l", "videomae-small")]
+    with pytest.raises(ValueError, match="action_model"):
+        manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams(), action_model="nope")
+
+
+def test_deleting_a_job_keeps_a_video_another_job_uses(manager):
+    source = manager.settings.jobs_dir / "uploads" / "shared.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"video")
+    first = manager.create_job(source, source.name, AnalysisParams(), owns_video=True)
+    second = manager.create_job(source, source.name, AnalysisParams())
+    manager.cancel(first.job_id)
+    assert manager.delete(first.job_id)
+    assert source.exists(), "the second job still needs it"
+    manager.cancel(second.job_id)
+    assert manager.delete(second.job_id)
+    assert source.exists(), "the second job never owned it"
+
+
+def test_a_server_video_inside_the_jobs_folder_is_not_taken_as_owned(manager):
+    source = manager.settings.jobs_dir / "picked-by-hand.mp4"
+    source.write_bytes(b"video")
+    job = manager.create_job(source, source.name, AnalysisParams())
+    manager.cancel(job.job_id)
+    assert manager.delete(job.job_id)
+    assert source.exists()

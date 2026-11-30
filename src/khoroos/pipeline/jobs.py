@@ -5,6 +5,11 @@ handler. Jobs run on a single background worker thread — one at a time, becaus
 models together occupy enough memory that concurrent runs would thrash — and progress is
 published to subscribers over queues that the SSE endpoint drains.
 
+Previews (:mod:`khoroos.pipeline.preview`) run on the same worker with the same loaded
+detector, so a preview never competes with an analysis for memory. A video can be stored
+on the server before any job uses it (:meth:`JobManager.stage_video`), so previews and the
+analysis that follows share one upload.
+
 One job at a time does not mean one GPU at a time: a job whose device is a multi-device
 spec splits each batch across those devices inside the single run. See
 :mod:`khoroos.models.parallel`.
@@ -20,12 +25,14 @@ import shutil
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from khoroos.config import AnalysisParams, Settings, get_settings
+from khoroos.config import ACTION_MODELS, DETECTOR_MODELS, AnalysisParams, Settings, get_settings
 from khoroos.pipeline.types import AnalysisResult, ProgressEvent
 
 if TYPE_CHECKING:  # importing the runner eagerly would pull torch in at web-app startup
@@ -56,7 +63,14 @@ class Job:
     params: AnalysisParams
 
     render_overlay: bool = False
+    #: Whether the job's video is a copy made for it (a direct upload), deleted with it once
+    #: no other job uses it. A video already on the server never is; a staged upload follows
+    #: the staged lifecycle instead.
+    owns_video: bool = False
     device: str = "cpu"
+    #: The published detector and behaviour model to use; None for the server's own.
+    detector_model: str | None = None
+    action_model: str | None = None
 
     state: JobState = JobState.QUEUED
     progress: float = 0.0
@@ -67,6 +81,8 @@ class Job:
 
     result: AnalysisResult | None = None
     overlay_path: Path | None = None
+    #: What went wrong after the analysis succeeded: exports or the annotated video.
+    problems: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
@@ -77,6 +93,9 @@ class Job:
         return {
             "job_id": self.job_id,
             "device": self.device,
+            "detector_model": self.detector_model,
+            "action_model": self.action_model,
+            "tracker": self.params.tracker,
             "state": self.state.value,
             "progress": round(self.progress, 4),
             "stage": self.stage,
@@ -89,24 +108,70 @@ class Job:
                 (self.finished_at or time.time()) - (self.started_at or self.created_at), 1
             ),
             "has_overlay": self.overlay_path is not None and self.overlay_path.exists(),
+            "problems": self.problems,
         }
 
 
+@dataclass
+class StagedVideo:
+    """A video stored on the server for previews and the jobs that follow them.
+
+    An uploaded video (``owned``) lives under ``jobs_dir/staged`` and is deleted once it has
+    gone unused for ``Settings.job_ttl_hours`` and no job refers to it. A video already on
+    the server is only referred to, never deleted.
+    """
+
+    video_id: str
+    path: Path
+    name: str
+    size_bytes: int
+    owned: bool
+    info: dict[str, Any]
+    last_used: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "video_id": self.video_id,
+            "name": self.name,
+            "size_mb": round(self.size_bytes / 1e6, 1),
+            "video": self.info,
+        }
+
+
+@dataclass(eq=False)
+class _Task:
+    """Work for the worker thread that is not a job: a preview."""
+
+    work: Callable[[Any], Any]
+    device: str
+    detector_model: str | None
+    action_model: str | None = None
+    future: Future = field(default_factory=Future)
+
+
+class WorkerBusyError(RuntimeError):
+    """Raised when a preview is requested while an analysis is queued or running."""
+
+
 class JobManager:
-    """Owns the worker thread, the job registry and progress fan-out."""
+    """Owns the worker thread, the job registry, staged videos and progress fan-out."""
 
     def __init__(
         self, settings: Settings | None = None, runner: AnalysisRunner | None = None
     ) -> None:
         self.settings = settings or (runner.settings if runner is not None else get_settings())
-        #: Built on first use so the UI starts before 1.7 GB of weights load. Injectable so
+        #: Built on first use so the UI starts before the weights load. Injectable so
         #: callers — tests, embedders — can supply an already-loaded or stubbed runner.
         self.runner = runner
         self._managed_runner: AnalysisRunner | None = None
         self._runner_devices: list[str] | None = None
+        self._runner_detector: str | None = None
+        self._runner_action: str | None = None
         self._jobs: dict[str, Job] = {}
+        self._videos: dict[str, StagedVideo] = {}
+        self._tasks: set[_Task] = set()
         self._lock = threading.Lock()
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._queue: queue.Queue[str | _Task | None] = queue.Queue()
         self._subscribers: dict[str, list[queue.Queue]] = {}
         self._closed = threading.Event()
         self.settings.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -122,6 +187,10 @@ class JobManager:
         params: AnalysisParams,
         render_overlay: bool = False,
         device: str | None = None,
+        detector_model: str | None = None,
+        action_model: str | None = None,
+        *,
+        owns_video: bool = False,
     ) -> Job:
         if self._closed.is_set():
             raise RuntimeError("Job manager is closed.")
@@ -135,7 +204,10 @@ class JobManager:
             original_filename=original_filename,
             params=params,
             render_overlay=render_overlay,
+            owns_video=owns_video,
             device=selected_device,
+            detector_model=check_detector_model(detector_model),
+            action_model=check_action_model(action_model),
         )
         with self._lock:
             # Resolution may take time. Check again under the shutdown lock so a job
@@ -174,6 +246,9 @@ class JobManager:
     def delete(self, job_id: str) -> bool:
         """Delete a terminal job and its managed artifacts, never an external source video.
 
+        The video goes too only if it was a copy made for this job (``owns_video``) or a
+        staged upload, and no other job or staged entry still refers to it.
+
         Returns False if the job is absent. Active jobs raise ValueError. Registry changes
         and deletion are serialized so cleanup and HTTP deletion share the same operation.
         """
@@ -187,16 +262,169 @@ class JobManager:
             if directory.exists():
                 shutil.rmtree(directory)
             source = job.video_path
-            if source.resolve().is_relative_to(self.settings.jobs_dir.resolve()):
-                source.unlink(missing_ok=True)
             del self._jobs[job_id]
             self._subscribers.pop(job_id, None)
+            if self._is_staged_file(source):
+                # Shared with previews and possibly other jobs: removed once unused.
+                self._remove_unused_staged_file_locked(source)
+            elif job.owns_video:
+                target = source.resolve()
+                if not any(j.video_path.resolve() == target for j in self._jobs.values()):
+                    source.unlink(missing_ok=True)
             return True
 
     def job_dir(self, job_id: str) -> Path:
         path = self.settings.jobs_dir / job_id
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def runner_is_injected(self) -> bool:
+        """Whether the runner was supplied by the caller rather than built here."""
+        return self.runner is not None and self.runner is not self._managed_runner
+
+    # -- staged videos ------------------------------------------------------
+
+    @property
+    def staged_dir(self) -> Path:
+        return self.settings.jobs_dir / "staged"
+
+    def new_staged_path(self, filename: str) -> Path:
+        """A fresh path under ``staged_dir`` for an upload named ``filename``."""
+        directory = self.staged_dir / uuid.uuid4().hex[:12]
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / (Path(filename).name or "video")
+
+    def stage_video(self, path: Path, name: str, *, owned: bool) -> StagedVideo:
+        """Register a video for previews and jobs; reads its size, frame rate and length.
+
+        ``owned`` videos (uploads under :attr:`staged_dir`) are deleted when no longer used.
+        A video that cannot be decoded raises :class:`~khoroos.video.reader.VideoReadError`,
+        and an owned one is removed first.
+        """
+        try:
+            info = self._probe(path)
+        except Exception:
+            if owned:
+                self._remove_unused_staged_file(path)
+            raise
+        video = StagedVideo(
+            video_id=uuid.uuid4().hex[:12],
+            path=path,
+            name=name,
+            size_bytes=path.stat().st_size,
+            owned=owned,
+            info=info,
+        )
+        with self._lock:
+            self._videos[video.video_id] = video
+        return video
+
+    def staged_video(self, video_id: str) -> StagedVideo | None:
+        """The staged video, marked as just used, or None if unknown or expired."""
+        with self._lock:
+            video = self._videos.get(video_id)
+            if video is not None:
+                video.last_used = time.time()
+            return video
+
+    def discard_video(self, video_id: str) -> bool:
+        """Forget a staged video; its file goes once no job uses it."""
+        with self._lock:
+            video = self._videos.pop(video_id, None)
+        if video is None:
+            return False
+        if video.owned:
+            self._remove_unused_staged_file(video.path)
+        return True
+
+    def _probe(self, path: Path) -> dict[str, Any]:
+        runner = self.runner
+        factory = runner.analyzer.components.source_factory if runner is not None else None
+        if factory is None:
+            from khoroos.video.reader import VideoSource as factory
+        source = factory(path)
+        try:
+            return source.info.to_dict()
+        finally:
+            source.close()
+
+    def _is_staged_file(self, path: Path) -> bool:
+        return path.resolve().is_relative_to(self.staged_dir.resolve())
+
+    def _remove_unused_staged_file(self, path: Path) -> None:
+        """Delete a staged upload's folder if no staged entry or job refers to it."""
+        with self._lock:
+            self._remove_unused_staged_file_locked(path)
+
+    def _remove_unused_staged_file_locked(self, path: Path) -> None:
+        # Checked and removed under one lock, so a job created meanwhile keeps its video.
+        if not self._is_staged_file(path):
+            return
+        target = path.resolve()
+        in_use = any(v.path.resolve() == target for v in self._videos.values()) or any(
+            j.video_path.resolve() == target for j in self._jobs.values()
+        )
+        if not in_use:
+            shutil.rmtree(target.parent, ignore_errors=True)
+
+    # -- previews -------------------------------------------------------------
+
+    def busy(self) -> bool:
+        """Whether an analysis is queued or running."""
+        with self._lock:
+            return any(not job.state.is_terminal for job in self._jobs.values())
+
+    def run_preview(
+        self,
+        work: Callable[[Any], Any],
+        device: str | None = None,
+        detector_model: str | None = None,
+        timeout: float | None = None,
+        action_model: str | None = None,
+    ) -> Any:
+        """Run ``work(analyzer)`` on the worker thread with the models for these choices.
+
+        ``action_model`` is the behaviour model the next analysis will use. Previews never
+        load it, but naming it keeps the worker from reloading the detector for that
+        analysis.
+
+        Blocks until it finishes and returns its result or raises its exception. Raises
+        :class:`WorkerBusyError` while an analysis is queued or running: a preview would
+        otherwise wait for the whole analysis.
+        """
+        from khoroos.devices import resolve_devices
+
+        requested = device if device is not None else self.settings.device
+        task = _Task(
+            work=work,
+            device=",".join(resolve_devices(requested)),
+            detector_model=check_detector_model(detector_model),
+            action_model=check_action_model(action_model),
+        )
+        if self.busy():
+            raise WorkerBusyError("An analysis is running; previews resume when it finishes.")
+        with self._lock:
+            # Checked under the lock close() takes, so no task is queued behind its stop.
+            if self._closed.is_set():
+                raise RuntimeError("Job manager is closed.")
+            self._tasks.add(task)
+            self._queue.put(task)
+        try:
+            return task.future.result(timeout=timeout)
+        finally:
+            with self._lock:
+                self._tasks.discard(task)
+
+    def _run_task(self, task: _Task) -> None:
+        if not task.future.set_running_or_notify_cancel():
+            return
+        try:
+            self._prepare_runner(task.device, task.detector_model, task.action_model)
+            assert self.runner is not None
+            task.future.set_result(task.work(self.runner.analyzer))
+        except BaseException as exc:  # handed to the waiting request
+            task.future.set_exception(exc)
 
     # -- progress fan-out ---------------------------------------------------
 
@@ -250,6 +478,9 @@ class JobManager:
                 continue
             if job_id is None:
                 return
+            if isinstance(job_id, _Task):
+                self._run_task(job_id)
+                continue
             job = self.get(job_id)
             if job is None or job.state.is_terminal:
                 continue
@@ -278,7 +509,7 @@ class JobManager:
             self._publish(job)
 
         try:
-            self._prepare_runner(job.device)
+            self._prepare_runner(job.device, job.detector_model, job.action_model)
             assert self.runner is not None
             artifacts = self.runner.run(
                 job.video_path,
@@ -294,10 +525,10 @@ class JobManager:
 
             job.result = artifacts.result
             job.overlay_path = artifacts.overlay
-            if artifacts.export_error:
-                logger.warning(
-                    "Exports for job %s were not written: %s", job.job_id, artifacts.export_error
-                )
+            # An embedder's runner may return its own artifacts object without the list.
+            job.problems = list(getattr(artifacts, "problems", []))
+            for problem in job.problems:
+                logger.warning("Job %s: %s", job.job_id, problem)
 
             self._finish(job, JobState.COMPLETED, "Analysis complete")
 
@@ -308,25 +539,45 @@ class JobManager:
             job.error = str(exc)
             self._finish(job, JobState.FAILED, f"Failed: {exc}")
 
-    def _prepare_runner(self, device: str) -> None:
-        """Reuse models on one set of devices; release them before loading on another."""
+    def _prepare_runner(
+        self, device: str, detector_model: str | None = None, action_model: str | None = None
+    ) -> None:
+        """Reuse models for the same devices, detector and behaviour model; else reload.
+
+        Models load on first use, so a new runner costs nothing until it runs.
+        """
         from khoroos.devices import resolve_devices
         from khoroos.pipeline.runner import AnalysisRunner
 
         # Rechecked at execution time in case hardware changed while the job was queued.
         devices = resolve_devices(device)
+        detector = detector_model or self.settings.detector_model
+        action = action_model or self.settings.action_model
         if self.runner is not None:
             current = self._runner_devices or resolve_devices(self.runner.settings.device)
-            if current == devices:
+            current_detector = self._runner_detector or self.runner.settings.detector_model
+            current_action = self._runner_action or self.runner.settings.action_model
+            if current == devices and current_detector == detector and current_action == action:
                 return
             if self.runner is not self._managed_runner:
-                raise ValueError("An injected runner cannot switch devices; configure it directly.")
+                what = (
+                    "devices"
+                    if current != devices
+                    else "detectors"
+                    if current_detector != detector
+                    else "behaviour models"
+                )
+                raise ValueError(f"An injected runner cannot switch {what}; configure it directly.")
             self._release(current)
         self.runner = AnalysisRunner(
-            settings=self.settings.with_overrides(device=",".join(devices))
+            settings=self.settings.with_overrides(
+                device=",".join(devices), detector_model=detector, action_model=action
+            )
         )
         self._managed_runner = self.runner
         self._runner_devices = devices
+        self._runner_detector = detector
+        self._runner_action = action
 
     def _release(self, devices: list[str]) -> None:
         """Drop the managed runner and hand each device its cached memory back."""
@@ -334,6 +585,8 @@ class JobManager:
         self.runner = None
         self._managed_runner = None
         self._runner_devices = None
+        self._runner_detector = None
+        self._runner_action = None
         # Weights first, then the device worker threads a multi-device model holds; only
         # then is the memory actually free to give back.
         close = getattr(runner, "close", None)
@@ -363,13 +616,21 @@ class JobManager:
     # -- housekeeping -------------------------------------------------------
 
     def cleanup_expired(self) -> int:
-        """Delete terminal jobs once the configured TTL has elapsed since completion."""
+        """Delete terminal jobs once the configured TTL has elapsed since completion.
+
+        Staged videos unused for as long are forgotten too; their files go once no job
+        refers to them.
+        """
         cutoff = time.time() - self.settings.job_ttl_hours * 3600
         removed = 0
         for job in self.list_jobs():
             if not job.state.is_terminal or job.finished_at is None or job.finished_at >= cutoff:
                 continue
             removed += int(self.delete(job.job_id))
+        with self._lock:
+            stale = [v.video_id for v in self._videos.values() if v.last_used < cutoff]
+        for video_id in stale:
+            self.discard_video(video_id)
         return removed
 
     def close(self, timeout: float = 5.0) -> None:
@@ -387,6 +648,26 @@ class JobManager:
             for job_id in job_ids:
                 self.cancel(job_id)
             self._queue.put(None)
+            # Previews queued behind the stop marker would otherwise wait forever; one the
+            # worker has started cannot be cancelled and finishes first.
+            with self._lock:
+                pending = list(self._tasks)
+            for task in pending:
+                task.future.cancel()
         # A progress callback may request shutdown from the worker itself.
         if threading.current_thread() is not self._worker:
             self._worker.join(timeout=timeout)
+
+
+def check_detector_model(name: str | None) -> str | None:
+    """``name`` if it is a published detector (or None); otherwise a ValueError."""
+    if name is not None and name not in DETECTOR_MODELS:
+        raise ValueError(f"detector_model must be one of: {', '.join(DETECTOR_MODELS)}")
+    return name
+
+
+def check_action_model(name: str | None) -> str | None:
+    """``name`` if it is a published behaviour model (or None); otherwise a ValueError."""
+    if name is not None and name not in ACTION_MODELS:
+        raise ValueError(f"action_model must be one of: {', '.join(ACTION_MODELS)}")
+    return name

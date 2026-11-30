@@ -4,13 +4,19 @@ import json
 
 import pytest
 
-from khoroos.config import Settings
+from khoroos.config import (
+    ACTION_MODELS,
+    DEFAULT_ACTION_MODEL,
+    DEFAULT_DETECTOR_MODEL,
+    DETECTOR_MODELS,
+    Settings,
+)
 from khoroos.models import registry
 from khoroos.models.metadata import checkpoint_classes
 
 REPOS = {
-    "detector": "amirivojdan/chicken_rtdetrv2",
-    "action": "amirivojdan/chicken_vjepa2_action",
+    "detector": DETECTOR_MODELS[DEFAULT_DETECTOR_MODEL]["repo"],
+    "action": ACTION_MODELS[DEFAULT_ACTION_MODEL]["repo"],
 }
 
 
@@ -32,9 +38,15 @@ def snapshot(settings, repo_id, label="chicken"):
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
-    for name in ("DETECTOR_PATH", "ACTION_PATH", "DETECTOR_REPO", "ACTION_REPO"):
+    for name in (
+        "DETECTOR_PATH", "ACTION_PATH", "DETECTOR_REPO", "ACTION_REPO", "ACTION_MODEL", "ACTION_FORMAT",
+        "DETECTOR_MODEL", "DETECTOR_FORMAT",
+    ):
         monkeypatch.delenv(f"KHOROOS_{name}", raising=False)
-    return Settings(device="cpu", cache_dir=tmp_path / "cache")
+    # Format selection has its own tests; these exercise repository and cache resolution.
+    return Settings(
+        device="cpu", cache_dir=tmp_path / "cache", action_format="fp32", detector_format="fp32"
+    )
 
 
 @pytest.mark.parametrize("kind", REPOS)
@@ -42,8 +54,8 @@ def test_default_download_uses_private_repo_and_hub_cache(kind, settings, monkey
     calls = []
     real_snapshot_download = registry.snapshot_download
 
-    def download(repo_id, *, cache_dir, local_files_only=False):
-        calls.append((repo_id, cache_dir, local_files_only))
+    def download(repo_id, *, cache_dir, local_files_only=False, allow_patterns=None):
+        calls.append((repo_id, cache_dir, local_files_only, allow_patterns))
         if local_files_only:
             return real_snapshot_download(
                 repo_id, cache_dir=cache_dir, local_files_only=True,
@@ -53,13 +65,15 @@ def test_default_download_uses_private_repo_and_hub_cache(kind, settings, monkey
     monkeypatch.setattr(registry, "snapshot_download", download)
     path = registry.resolve_checkpoint(kind, settings=settings)
     assert path.is_dir()
+    # Only the metadata and the chosen format's weights are fetched.
+    patterns = ["*.json", *registry._FP32_WEIGHTS]
     assert calls == [
-        (REPOS[kind], settings.weights_dir, True),
-        (REPOS[kind], settings.weights_dir, False),
+        (REPOS[kind], settings.weights_dir, True, None),
+        (REPOS[kind], settings.weights_dir, False, patterns),
     ]
     calls.clear()
     assert registry.resolve_checkpoint(kind, settings=settings, allow_download=False) == path
-    assert calls == [(REPOS[kind], settings.weights_dir, True)]
+    assert calls == [(REPOS[kind], settings.weights_dir, True, None)]
 
 
 @pytest.mark.parametrize("kind", REPOS)
@@ -124,7 +138,7 @@ def test_incomplete_snapshot_requires_download(settings, monkeypatch):
     with pytest.raises(registry.CheckpointNotFoundError):
         registry.resolve_checkpoint("action", settings=settings, allow_download=False)
 
-    def download(repo_id, active_settings):
+    def download(repo_id, active_settings, allow_patterns=None):
         assert repo_id == REPOS["action"]
         assert active_settings == settings
         return checkpoint(path)
@@ -146,3 +160,17 @@ def test_download_failure_explains_private_repo_authentication(settings, monkeyp
 def test_invalid_kind_is_rejected(lookup, settings):
     with pytest.raises(ValueError, match="Unknown checkpoint kind"):
         lookup("unknown", settings=settings)
+
+
+def test_a_partly_downloaded_snapshot_is_found_offline(settings, monkeypatch):
+    """huggingface_hub 1.x refuses partial snapshots offline; Khoroos caches one format only."""
+    repo = REPOS["detector"]
+    path = snapshot(settings, repo)
+
+    def download(repo_id, *, cache_dir, local_files_only=False, allow_patterns=None):
+        assert local_files_only, "nothing may be downloaded"
+        raise registry.IncompleteSnapshotError("6 file(s) are missing", str(path))
+
+    monkeypatch.setattr(registry, "snapshot_download", download)
+    assert registry.resolve_checkpoint("detector", settings=settings, allow_download=False) == path
+    assert registry.checkpoint_status(settings)["detector"]["available"] is True

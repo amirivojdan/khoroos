@@ -20,7 +20,7 @@ from pathlib import Path
 from types import TracebackType
 
 from khoroos.config import AnalysisParams, Settings, get_settings
-from khoroos.pipeline.analyze import VideoAnalyzer
+from khoroos.pipeline.analyze import CancelledError, VideoAnalyzer
 from khoroos.pipeline.types import AnalysisResult, ProgressEvent
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,25 @@ class RunArtifacts:
     overlay: Path | None = None
     #: Set when exports failed and ``require_exports`` was False.
     export_error: str | None = None
+    #: Set when the annotated video failed and ``require_exports`` was False.
+    overlay_error: str | None = None
+    #: Set when the run was cancelled after its analysis, before or while the annotated video
+    #: rendered, and ``require_exports`` was False: the analysis stands, the video does not.
+    overlay_cancelled: bool = False
+
+    @property
+    def problems(self) -> list[str]:
+        """What went wrong after the analysis itself succeeded, in words for the user."""
+        problems = []
+        if self.export_error:
+            problems.append(f"The result files could not be written: {self.export_error}")
+        if self.overlay_error:
+            problems.append(f"The annotated video could not be made: {self.overlay_error}")
+        if self.overlay_cancelled:
+            problems.append(
+                "The annotated video was cancelled; the analysis had finished and is kept."
+            )
+        return problems
 
     @property
     def paths(self) -> dict[str, Path]:
@@ -64,11 +83,27 @@ class AnalysisRunner:
         *,
         exporter: Callable[[AnalysisResult, Path], dict[str, Path]] | None = None,
         overlay_renderer: Callable[..., Path] | None = None,
+        action_model: str | None = None,
+        action_format: str | None = None,
+        detector_model: str | None = None,
+        detector_format: str | None = None,
     ) -> None:
+        choices = dict(
+            action_model=action_model,
+            action_format=action_format,
+            detector_model=detector_model,
+            detector_format=detector_format,
+        )
+        if analyzer is not None and any(choices.values()):
+            raise ValueError("Choose models and formats on the VideoAnalyzer you pass in.")
         self.exporter = exporter
         self.overlay_renderer = overlay_renderer
         self.settings = settings or (analyzer.settings if analyzer is not None else get_settings())
-        self.analyzer = analyzer or VideoAnalyzer(settings=self.settings)
+        if analyzer is None:
+            analyzer = VideoAnalyzer(settings=self.settings, **choices)
+            # Keep the runner's settings in step with the model choice it just applied.
+            self.settings = analyzer.settings
+        self.analyzer = analyzer
 
     def run(
         self,
@@ -84,9 +119,15 @@ class AnalysisRunner:
         """Analyse ``video_path`` and write its artifacts into ``output_dir``.
 
         ``require_exports`` is what the two surfaces genuinely disagree on. The CLI was
-        asked for files and should fail loudly if it cannot write them; the web worker
-        holds the result in memory and would rather complete the job with downloads
-        degraded than throw away a multi-minute analysis over a full disk.
+        asked for files and should fail loudly if it cannot write them or the annotated
+        video; the web worker holds the result in memory and would rather complete the job
+        with downloads degraded than throw away a multi-minute analysis over a full disk or
+        a video that will not encode. Such failures are then reported in
+        :attr:`RunArtifacts.problems`. ``should_cancel`` is checked before and while the
+        annotated video renders too. Cancelling during analysis raises
+        :class:`~khoroos.pipeline.analyze.CancelledError`; cancelling after it skips the video
+        and, unless ``require_exports``, returns the finished analysis with the video marked
+        cancelled.
         """
         output_dir = Path(output_dir)
         video_path = Path(video_path)
@@ -106,23 +147,69 @@ class AnalysisRunner:
         artifacts = RunArtifacts(result=result, output_dir=output_dir)
 
         emit("export", "Writing exports")
-        artifacts.exports = self._export(result, output_dir, require_exports, artifacts)
+        artifacts.exports = self._export(result, output_dir, require_exports, artifacts, video_path)
 
         if render_overlay:
+            artifacts.overlay = self._overlay(
+                video_path, result, output_dir, require_exports, artifacts, should_cancel, emit
+            )
+        return artifacts
+
+    def _overlay(
+        self,
+        video_path: Path,
+        result: AnalysisResult,
+        output_dir: Path,
+        require_exports: bool,
+        artifacts: RunArtifacts,
+        should_cancel: Callable[[], bool] | None,
+        emit: Callable[[str, str], None],
+    ) -> Path | None:
+        """Render the annotated video, or record why not; see :meth:`run`."""
+        try:
+            # Cancelled once the analysis was done: the analysis stands, the video is skipped.
+            if should_cancel is not None and should_cancel():
+                raise CancelledError("Analysis cancelled.")
             emit("overlay", "Rendering annotated video")
             render = self.overlay_renderer
             if render is None:
                 from khoroos.video.writer import render_overlay as render
 
-                render = partial(render, source_factory=self.analyzer.components.source_factory)
-            artifacts.overlay = render(
+                render = partial(
+                    render,
+                    source_factory=self.analyzer.components.source_factory,
+                    should_cancel=should_cancel,
+                )
+            return render(
                 video_path,
                 result,
                 output_dir / "annotated.mp4",
                 max_seconds=result.video.duration_seconds,
             )
+        except CancelledError:
+            if require_exports:
+                raise
+            artifacts.overlay_cancelled = True
+        except Exception as exc:
+            if require_exports:
+                raise
+            logger.exception("Could not render the annotated video for %s", video_path)
+            artifacts.overlay_error = str(exc) or type(exc).__name__
+        return None
 
-        return artifacts
+    def _still(self, video_path: Path, result: AnalysisResult):
+        """The frame halfway through the analysed part, for the heat map to lie over."""
+        try:
+            source = self.analyzer.components.source_factory(video_path)
+            try:
+                index = max(0, min(source.info.num_frames, result.video.num_frames) // 2)
+                frame = source.get_frames([index])[0]
+                return frame.permute(1, 2, 0).cpu().numpy()
+            finally:
+                source.close()
+        except Exception:  # the map is still useful over a plain background
+            logger.warning("Could not read a still of %s for the heat map", video_path)
+            return None
 
     def close(self) -> None:
         """Release the loaded models. The runner reloads them on its next run."""
@@ -145,13 +232,20 @@ class AnalysisRunner:
         output_dir: Path,
         require_exports: bool,
         artifacts: RunArtifacts,
+        video_path: Path,
     ) -> dict[str, Path]:
         export = self.exporter
+        heatmaps = export is None
         if export is None:
             from khoroos.statistics.export import export_all as export
 
         try:
-            return export(result, output_dir)
+            paths = export(result, output_dir)
+            if heatmaps:
+                from khoroos.statistics.heatmap import export_heatmaps
+
+                paths.update(export_heatmaps(result, output_dir, self._still(video_path, result)))
+            return paths
         except OSError as exc:
             if require_exports:
                 raise

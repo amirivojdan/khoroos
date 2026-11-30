@@ -245,7 +245,8 @@ def test_default_overlay_uses_injected_reader(custom_pipeline, tmp_path):
 
     analyzer, readers, _ = custom_pipeline
     artifacts = AnalysisRunner(analyzer).run("memory", tmp_path, render_overlay=True)
-    assert len(readers) == 2
+    # Analysis, the heat map's still and the overlay each open the injected reader.
+    assert len(readers) == 3
     assert all(reader.closed for reader in readers)
     with VideoSource(artifacts.overlay) as source:
         assert source.width == 100
@@ -268,7 +269,8 @@ def test_overlay_closes_injected_reader_when_encoder_setup_fails(
     monkeypatch.setattr(av, "open", fail)
     with pytest.raises(RuntimeError, match="encoder failed"):
         AnalysisRunner(analyzer).run("memory", tmp_path, render_overlay=True)
-    assert len(readers) == 2
+    # Analysis, the heat map's still and the overlay each open the injected reader.
+    assert len(readers) == 3
     assert all(reader.closed for reader in readers)
 
 

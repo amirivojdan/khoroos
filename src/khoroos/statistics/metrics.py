@@ -7,6 +7,7 @@ alert rules, or normative reference values are applied.
 from __future__ import annotations
 
 import logging
+from bisect import bisect_right
 from collections import defaultdict
 from typing import Any
 
@@ -18,7 +19,7 @@ from khoroos.pipeline.types import ActionPrediction, VideoInfo
 logger = logging.getLogger(__name__)
 
 
-def _effective_intervals(
+def effective_intervals(
     predictions: list[ActionPrediction],
 ) -> list[tuple[ActionPrediction, float, float]]:
     """Assign overlapping windows non-overlapping temporal support.
@@ -53,6 +54,43 @@ def _effective_intervals(
     return effective
 
 
+#: The former private name, kept for callers that used it.
+_effective_intervals = effective_intervals
+
+
+BehaviourIndex = dict[int, tuple[list[float], list[tuple[float, float, ActionPrediction]]]]
+
+
+def behaviour_index(predictions: list[ActionPrediction]) -> BehaviourIndex:
+    """Each track's effective intervals as ``(start, end, prediction)`` in time order, with
+    their starts, for :func:`behaviour_at`."""
+    spans_by_track: dict[int, list[tuple[float, float, ActionPrediction]]] = defaultdict(list)
+    for p, start, end in effective_intervals(predictions):
+        spans_by_track[p.track_id].append((start, end, p))
+    index: BehaviourIndex = {}
+    for track_id, spans in spans_by_track.items():
+        spans.sort(key=lambda span: span[0])
+        index[track_id] = ([span[0] for span in spans], spans)
+    return index
+
+
+def behaviour_at(index: BehaviourIndex, track_id: int, t: float) -> ActionPrediction | None:
+    """The clip a track's behaviour comes from at time ``t``, uncertain or not, or None.
+
+    The time budget's own rule: the clip whose effective interval holds ``t``. The annotated
+    video and the web viewer use it too, so a moment is counted, drawn and shown alike.
+    """
+    entry = index.get(track_id)
+    if entry is None:
+        return None
+    starts, spans = entry
+    i = bisect_right(starts, t) - 1
+    if i < 0:
+        return None
+    start, end, prediction = spans[i]
+    return prediction if start <= t < end else None
+
+
 def time_budget(predictions: list[ActionPrediction]) -> dict[str, Any]:
     """Share of observed bird-time spent in each behaviour.
 
@@ -63,7 +101,7 @@ def time_budget(predictions: list[ActionPrediction]) -> dict[str, Any]:
     counts: dict[str, int] = defaultdict(int)
     total = 0.0
 
-    for p, start, end in _effective_intervals(predictions):
+    for p, start, end in effective_intervals(predictions):
         duration = end - start
         label = UNCERTAIN_LABEL if p.is_uncertain else p.label
         seconds[label] += duration
@@ -113,7 +151,10 @@ def group_shares(
         secs = sum(by_class.get(m, {}).get("seconds", 0.0) for m in members)
         out[group] = {
             "seconds": round(secs, 2),
-            "share": round(secs / confident, 4) if confident else 0.0,
+            # Of confidently labelled time, as the key says: uncertain time belongs to no
+            # group. Named like the time budget's own share of confident time, not its
+            # ``share``, which is of all observed time.
+            "share_of_confident": round(secs / confident, 4) if confident else 0.0,
             "members": list(members),
         }
     return out
@@ -123,7 +164,9 @@ def per_bird_budgets(predictions: list[ActionPrediction]) -> dict[int, dict[str,
     """Behaviour budget for each tracked bird.
 
     Approximate by construction: identity switches in a dense flock mean a "bird" here is
-    a track, not necessarily one animal for the whole video.
+    a track, not necessarily one animal for the whole video. ``by_class`` shares are of the
+    track's observed time, uncertain time included; ``dominant`` is the behaviour with the
+    most confidently labelled time, or None when all of it was uncertain.
     """
     by_track: dict[int, list[ActionPrediction]] = defaultdict(list)
     for p in predictions:
@@ -138,8 +181,11 @@ def per_bird_budgets(predictions: list[ActionPrediction]) -> dict[int, dict[str,
             "start_s": round(preds[0].start_seconds, 2),
             "end_s": round(preds[-1].end_seconds, 2),
             "observed_seconds": budget["total_bird_seconds"],
+            "uncertain_share": budget["uncertain_share"],
             "by_class": {k: v["share"] for k, v in budget["by_class"].items()},
-            "dominant": next(iter(budget["by_class"]), None),
+            "dominant": next(
+                (label for label in budget["by_class"] if label != UNCERTAIN_LABEL), None
+            ),
             "n_windows": len(preds),
         }
     return out
@@ -159,7 +205,7 @@ def activity_timeline(
     matrix = np.zeros((n_bins, len(labels)), dtype=np.float32)
     label_index = {name: i for i, name in enumerate(labels)}
 
-    for p, effective_start, effective_end in _effective_intervals(predictions):
+    for p, effective_start, effective_end in effective_intervals(predictions):
         label = UNCERTAIN_LABEL if p.is_uncertain else p.label
         # Spread the window's duration across every bin it overlaps.
         start_bin = int(effective_start // bin_seconds)
@@ -184,48 +230,10 @@ def activity_timeline(
     }
 
 
-def spatial_activity(
-    predictions: list[ActionPrediction],
-    video: VideoInfo,
-    grid: int = 12,
-) -> dict[str, Any]:
-    """Occupancy and dominant behaviour per spatial cell.
-
-    Counts classified windows by the center of their representative box.
-    """
-    cell_w = video.width / grid
-    cell_h = video.height / grid
-    counts = np.zeros((grid, grid), dtype=np.int32)
-    per_cell_labels: dict[tuple[int, int], dict[str, float]] = defaultdict(
-        lambda: defaultdict(float)
-    )
-
-    for p in predictions:
-        x1, y1, x2, y2 = p.box
-        cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
-        col = min(grid - 1, max(0, int(cx // cell_w)))
-        row = min(grid - 1, max(0, int(cy // cell_h)))
-        counts[row, col] += 1
-        if not p.is_uncertain:
-            per_cell_labels[(row, col)][p.label] += p.end_seconds - p.start_seconds
-
-    dominant: dict[str, str] = {}
-    for (row, col), labels in per_cell_labels.items():
-        dominant[f"{row},{col}"] = max(labels.items(), key=lambda kv: kv[1])[0]
-
-    return {
-        "grid": grid,
-        "cell_width": round(cell_w, 1),
-        "cell_height": round(cell_h, 1),
-        "counts": counts.tolist(),
-        "dominant_behaviour": dominant,
-    }
-
-
 def population_stats(frame_counts: list[tuple[float, int]]) -> dict[str, Any]:
     """Bird-count statistics from raw per-frame detections."""
     if not frame_counts:
-        return {"mean": 0.0, "min": 0, "max": 0, "series": []}
+        return {"mean": 0.0, "median": 0.0, "min": 0, "max": 0, "series": []}
     values = np.array([c for _, c in frame_counts], dtype=np.float32)
     return {
         "mean": round(float(values.mean()), 2),
@@ -236,43 +244,68 @@ def population_stats(frame_counts: list[tuple[float, int]]) -> dict[str, Any]:
     }
 
 
+def _track_bouts(
+    intervals: list[tuple[ActionPrediction, float, float]],
+) -> list[tuple[str, float, bool]]:
+    """One track's bouts as ``(label, seconds, censored)``; see :func:`bout_stats`."""
+    intervals = sorted(intervals, key=lambda item: item[1])
+    # The track's observed span, uncertain windows included.
+    first = intervals[0][1]
+    last = max(end for _, _, end in intervals)
+    found: list[tuple[str, float, bool]] = []
+    current: list | None = None  # [label, start, end]
+    for p, start, end in intervals:
+        same = current is not None and not p.is_uncertain and p.label == current[0]
+        if same and start <= current[2] + 1e-6:
+            current[2] = max(current[2], end)
+            continue
+        if current is not None:
+            found.append(tuple(current))
+        current = None if p.is_uncertain else [p.label, start, end]
+    if current is not None:
+        found.append(tuple(current))
+    return [
+        (label, bout_end - bout_start, bout_start <= first + 1e-6 or bout_end >= last - 1e-6)
+        for label, bout_start, bout_end in found
+    ]
+
+
 def bout_stats(predictions: list[ActionPrediction]) -> dict[str, Any]:
     """Bout counts and durations per behaviour.
 
     A bout is a run of consecutive windows of the same behaviour within one track, so
-    "10 short feeding visits" reads differently from "one long feeding period".
+    "10 short feeding visits" reads differently from "one long feeding period". An uncertain
+    window or a gap in the track ends a bout.
+
+    A bout at the start or end of its track's observed time is *censored*: the bird may have
+    been doing it before the track began or after it ended (the recording's start or end, a
+    bird coming into view or leaving it, a track that broke), so its true length is unknown
+    and only a lower bound. Averaging such bouts with complete ones biases the mean
+    downwards, most on short recordings, so ``mean_complete_duration_s`` averages complete
+    bouts only (None when there are none). ``n_bouts``, ``mean_duration_s`` and ``total_s``
+    count every bout.
     """
     intervals_by_track: dict[int, list[tuple[ActionPrediction, float, float]]] = defaultdict(list)
-    for p, start, end in _effective_intervals(predictions):
-        if not p.is_uncertain:
-            intervals_by_track[p.track_id].append((p, start, end))
+    for p, start, end in effective_intervals(predictions):
+        intervals_by_track[p.track_id].append((p, start, end))
 
-    bouts: dict[str, list[float]] = defaultdict(list)
+    bouts: dict[str, list[tuple[float, bool]]] = defaultdict(list)
     for intervals in intervals_by_track.values():
-        intervals.sort(key=lambda item: item[1])
-        current_label: str | None = None
-        bout_start = 0.0
-        bout_end = 0.0
-        for p, start, end in intervals:
-            contiguous = current_label == p.label and start <= bout_end + 1e-6
-            if contiguous:
-                bout_end = max(bout_end, end)
-                continue
-            if current_label is not None:
-                bouts[current_label].append(bout_end - bout_start)
-            current_label = p.label
-            bout_start, bout_end = start, end
-        if current_label is not None:
-            bouts[current_label].append(bout_end - bout_start)
+        for label, duration, censored in _track_bouts(intervals):
+            bouts[label].append((duration, censored))
 
-    return {
-        label: {
+    out: dict[str, Any] = {}
+    for label, entries in sorted(bouts.items()):
+        durations = [duration for duration, _ in entries]
+        complete = [duration for duration, censored in entries if not censored]
+        out[label] = {
             "n_bouts": len(durations),
             "mean_duration_s": round(float(np.mean(durations)), 2),
             "total_s": round(float(np.sum(durations)), 2),
+            "n_censored": len(durations) - len(complete),
+            "mean_complete_duration_s": round(float(np.mean(complete)), 2) if complete else None,
         }
-        for label, durations in sorted(bouts.items())
-    }
+    return out
 
 
 def compute_metrics(
@@ -296,5 +329,4 @@ def compute_metrics(
         "timeline": activity_timeline(predictions, video.duration_seconds, bin_seconds),
         "per_bird": per_bird_budgets(predictions),
         "bouts": bout_stats(predictions),
-        "spatial": spatial_activity(predictions, video),
     }

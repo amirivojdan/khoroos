@@ -3,28 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import mimetypes
 import os
 import queue
+import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from khoroos.config import (
+    MAX_PREVIEW_SECONDS,
     PRESETS,
+    VIDEO_SUFFIXES,
     AnalysisParams,
     params_for_preset,
 )
-from khoroos.pipeline.jobs import Job, JobManager, JobState
+from khoroos.pipeline.jobs import Job, JobManager, JobState, StagedVideo, WorkerBusyError
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm", ".mpg", ".mpeg"}
+ALLOWED_SUFFIXES = VIDEO_SUFFIXES
 
 
 def _manager(request: Request) -> JobManager:
@@ -52,12 +59,13 @@ def get_config(request: Request) -> dict[str, Any]:
     """
     from khoroos.environment import describe_environment
 
-    runner = _manager(request).runner
-    if runner is not None:
+    manager = _manager(request)
+    if manager.runner_is_injected:
         # Preserve injected metadata while keeping defaults independent of previous jobs.
-        analyzer = runner.analyzer
+        analyzer = manager.runner.analyzer
         settings = analyzer.settings.with_overrides(device=request.app.state.settings.device)
         return analyzer.describe_environment(settings=settings)
+    # Models the worker loaded for earlier jobs and previews are not this server's defaults.
     return describe_environment(request.app.state.settings)
 
 
@@ -107,6 +115,208 @@ def browse(request: Request, path: str | None = None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Videos
+# ---------------------------------------------------------------------------
+
+
+def _video_path_on_server(server_path: str) -> Path:
+    video_path = Path(server_path).expanduser()
+    if not video_path.is_file():
+        raise HTTPException(status_code=400, detail=f"No such file: {video_path}")
+    if video_path.suffix.lower() not in ALLOWED_SUFFIXES:
+        raise HTTPException(status_code=400, detail=f"Unsupported video type {video_path.suffix}")
+    return video_path
+
+
+def _upload_suffix(file: UploadFile) -> str:
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(status_code=400, detail=f"Unsupported video type {suffix!r}")
+    return suffix
+
+
+async def _receive_upload(file: UploadFile, destination: Path, limit_mb: int) -> None:
+    """Write an upload to ``destination`` in chunks, refusing it past ``limit_mb``."""
+    limit = limit_mb * 1024 * 1024
+    written = 0
+    try:
+        # "xb": a fresh file only, never one another upload is writing.
+        with destination.open("xb") as handle:
+            while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if written > limit:
+                    raise HTTPException(
+                        status_code=413, detail=f"Upload exceeds the {limit_mb} MB limit."
+                    )
+                handle.write(chunk)
+    except BaseException:
+        # Too large, the client gone, or the disk full: a partial upload is no video.
+        destination.unlink(missing_ok=True)
+        raise
+
+
+@router.post("/videos")
+async def stage_video(
+    request: Request,
+    file: UploadFile | None = File(None),
+    server_path: str | None = Form(None),
+) -> dict[str, Any]:
+    """Store a video on the server for previews and the analysis that follows them.
+
+    Returns a ``video_id`` that ``/preview/*`` and ``/jobs`` accept in place of a file, so
+    a video is uploaded once however many previews come before its analysis.
+    """
+    from khoroos.video.reader import VideoReadError
+
+    manager = _manager(request)
+    if file is None and not server_path:
+        raise HTTPException(status_code=400, detail="Provide either a file upload or server_path.")
+    if server_path:
+        path, name, owned = _video_path_on_server(server_path), None, False
+    else:
+        assert file is not None
+        _upload_suffix(file)
+        path = manager.new_staged_path(file.filename or "video")
+        try:
+            await _receive_upload(file, path, request.app.state.settings.max_upload_mb)
+        except BaseException:
+            shutil.rmtree(path.parent, ignore_errors=True)
+            raise
+        name, owned = file.filename, True
+    try:
+        video = await run_in_threadpool(manager.stage_video, path, name or path.name, owned=owned)
+    except VideoReadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return video.to_dict()
+
+
+@router.delete("/videos/{video_id}")
+def discard_video(request: Request, video_id: str) -> dict[str, bool]:
+    """Forget a stored video. An uploaded copy is deleted once no analysis uses it."""
+    if not _manager(request).discard_video(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+    return {"deleted": True}
+
+
+def _staged_or_404(request: Request, video_id: str) -> StagedVideo:
+    video = _manager(request).staged_video(video_id)
+    if video is None:
+        raise HTTPException(
+            status_code=404, detail="Video not found; it may have expired. Choose it again."
+        )
+    return video
+
+
+# ---------------------------------------------------------------------------
+# Previews
+# ---------------------------------------------------------------------------
+
+
+class PreviewRequest(BaseModel):
+    """Settings a preview shares with the analysis it is a preview of."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    video_id: str
+    device: str | None = None
+    detector_model: str | None = None
+    #: The behaviour model the analysis will use; previews do not load it.
+    action_model: str | None = None
+    preset: str = "balanced"
+    detection_confidence: float | None = None
+    tracker: str | None = None
+    roi: str | None = None
+    detection_batch_size: int | None = None
+
+    def params(self) -> AnalysisParams:
+        return _build_params(
+            self.preset,
+            {
+                "detection_confidence": self.detection_confidence,
+                "tracker": self.tracker,
+                "roi": self.roi,
+                "detection_batch_size": self.detection_batch_size,
+            },
+        )
+
+
+class DetectionPreviewRequest(PreviewRequest):
+    #: Time of the frame; None picks one second in, or the middle of a shorter video.
+    seconds: float | None = Field(None, ge=0)
+
+
+class TrackingPreviewRequest(PreviewRequest):
+    start_seconds: float = Field(0.0, ge=0)
+    duration_seconds: float = Field(5.0, gt=0, le=MAX_PREVIEW_SECONDS)
+
+
+def _run_preview(request: Request, body: PreviewRequest, work) -> Any:
+    """Run ``work(analyzer, path, params)`` on the analysis worker; HTTP errors for failures."""
+    from khoroos.video.reader import VideoReadError
+
+    video = _staged_or_404(request, body.video_id)
+    params = body.params()
+    try:
+        return _manager(request).run_preview(
+            lambda analyzer: work(analyzer, video.path, params),
+            device=body.device,
+            detector_model=body.detector_model,
+            action_model=body.action_model,
+        )
+    except WorkerBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, VideoReadError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _jpeg_url(frame, max_width: int | None, quality: int) -> str:
+    from khoroos.pipeline.preview import encode_jpeg
+
+    data = base64.b64encode(encode_jpeg(frame, max_width=max_width, quality=quality))
+    return "data:image/jpeg;base64," + data.decode("ascii")
+
+
+@router.post("/preview/detections")
+def preview_detections(request: Request, body: DetectionPreviewRequest) -> dict[str, Any]:
+    """Detect birds in one frame of a stored video with the given settings.
+
+    Returns every box down to ``score_floor``, so the page can show any confidence without
+    another request, and the frame itself as a JPEG data URL.
+    """
+    from khoroos.pipeline.preview import preview_detections as detect
+
+    preview = _run_preview(
+        request,
+        body,
+        lambda analyzer, path, params: detect(analyzer, path, body.seconds, params),
+    )
+    payload = preview.to_dict()
+    payload["count"] = preview.count(roi=body.params().roi)
+    payload["image"] = _jpeg_url(preview.frame, max_width=1280, quality=85)
+    return payload
+
+
+@router.post("/preview/tracking")
+def preview_tracking(request: Request, body: TrackingPreviewRequest) -> dict[str, Any]:
+    """Detect and track birds for a few seconds of a stored video with the given settings.
+
+    Returns the detector frames as JPEG data URLs with each track's boxes on them.
+    """
+    from khoroos.pipeline.preview import preview_tracking as track
+
+    preview = _run_preview(
+        request,
+        body,
+        lambda analyzer, path, params: track(
+            analyzer, path, body.start_seconds, body.duration_seconds, params
+        ),
+    )
+    payload = preview.to_dict()
+    payload["frames"] = [_jpeg_url(frame, None, 75) for frame in preview.frames]
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # Jobs
 # ---------------------------------------------------------------------------
 
@@ -141,11 +351,15 @@ async def create_job(
     request: Request,
     file: UploadFile | None = File(None),
     server_path: str | None = Form(None),
+    video_id: str | None = Form(None),
     preset: str = Form("balanced"),
     device: str | None = Form(None),
+    detector_model: str | None = Form(None),
+    action_model: str | None = Form(None),
     max_seconds: float | None = Form(None),
     min_confidence: float | None = Form(None),
     detection_confidence: float | None = Form(None),
+    tracker: str | None = Form(None),
     detection_batch_size: int | None = Form(None),
     action_batch_size: int | None = Form(None),
     action_classes: str | None = Form(None),
@@ -158,18 +372,23 @@ async def create_job(
     save_classified_tracklets: bool = Form(False),
     classified_tracklets_dir: str | None = Form(None),
 ) -> dict[str, Any]:
-    """Start an analysis from an upload or a path on the server."""
+    """Start an analysis from an upload, a path on the server or a stored video."""
     manager = _manager(request)
     settings = request.app.state.settings
 
-    if file is None and not server_path:
-        raise HTTPException(status_code=400, detail="Provide either a file upload or server_path.")
+    if file is None and not server_path and not video_id:
+        raise HTTPException(
+            status_code=400, detail="Provide a file upload, server_path or video_id."
+        )
 
     from khoroos.devices import resolve_devices
+    from khoroos.pipeline.jobs import check_action_model, check_detector_model
 
     try:
         requested = device if device is not None else settings.device
         selected_device = ",".join(resolve_devices(requested))
+        check_detector_model(detector_model or None)
+        check_action_model(action_model or None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -181,6 +400,7 @@ async def create_job(
             "max_duration_seconds": max_seconds,
             "min_confidence": min_confidence,
             "detection_confidence": detection_confidence,
+            "tracker": tracker,
             "detection_batch_size": detection_batch_size,
             "action_batch_size": action_batch_size,
             "action_classes": action_classes,
@@ -198,47 +418,40 @@ async def create_job(
         },
     )
 
-    if server_path:
-        video_path = Path(server_path).expanduser()
-        if not video_path.is_file():
-            raise HTTPException(status_code=400, detail=f"No such file: {video_path}")
-        if video_path.suffix.lower() not in ALLOWED_SUFFIXES:
-            raise HTTPException(
-                status_code=400, detail=f"Unsupported video type {video_path.suffix}"
-            )
+    if video_id:
+        staged = _staged_or_404(request, video_id)
+        video_path, original_name = staged.path, staged.name
+    elif server_path:
+        video_path = _video_path_on_server(server_path)
         original_name = video_path.name
     else:
         assert file is not None
-        suffix = Path(file.filename or "").suffix.lower()
-        if suffix not in ALLOWED_SUFFIXES:
-            raise HTTPException(status_code=400, detail=f"Unsupported video type {suffix!r}")
-
+        suffix = _upload_suffix(file)
         uploads = settings.jobs_dir / "uploads"
         uploads.mkdir(parents=True, exist_ok=True)
-        video_path = uploads / f"{Path(file.filename or 'video').stem}-{id(file):x}{suffix}"
-
-        limit = settings.max_upload_mb * 1024 * 1024
-        written = 0
-        with video_path.open("wb") as handle:
-            while chunk := await file.read(1024 * 1024):
-                written += len(chunk)
-                if written > limit:
-                    handle.close()
-                    video_path.unlink(missing_ok=True)
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Upload exceeds the {settings.max_upload_mb} MB limit.",
-                    )
-                handle.write(chunk)
+        # A fresh name per upload: two uploads of one file must not share, and so overwrite
+        # or delete, each other's copy.
+        stem = Path(file.filename or "video").stem
+        video_path = uploads / f"{stem}-{uuid.uuid4().hex[:12]}{suffix}"
+        await _receive_upload(file, video_path, settings.max_upload_mb)
         original_name = file.filename or video_path.name
 
-    job = manager.create_job(
-        video_path=video_path,
-        original_filename=original_name,
-        params=params,
-        render_overlay=render_overlay,
-        device=selected_device,
-    )
+    try:
+        job = manager.create_job(
+            video_path=video_path,
+            original_filename=original_name,
+            params=params,
+            render_overlay=render_overlay,
+            device=selected_device,
+            detector_model=detector_model or None,
+            action_model=action_model or None,
+            owns_video=file is not None and not video_id and not server_path,
+        )
+    except BaseException:
+        # An upload no job took would otherwise stay on disk for good.
+        if file is not None and not video_id and not server_path:
+            video_path.unlink(missing_ok=True)
+        raise
     return job.status_dict()
 
 
@@ -334,6 +547,8 @@ def download_export(request: Request, job_id: str, artifact: str) -> FileRespons
         "predictions": "predictions.csv",
         "time_budget": "time_budget.csv",
         "per_bird": "per_bird.csv",
+        "heatmap": "heatmap.png",
+        "heatmaps": "heatmaps.npz",
     }
     if artifact not in filenames:
         raise HTTPException(status_code=404, detail=f"Unknown export {artifact!r}")

@@ -1,7 +1,7 @@
 # Replacing pipeline components
 
-Khoroos separates algorithms from orchestration. The default pipeline still uses RT-DETRv2,
-SORT tracking, stable sliding-window crops, and V-JEPA2. You can replace each stage without
+Khoroos separates algorithms from orchestration. The default pipeline uses D-FINE-L (or one
+of the other published detectors), SORT tracking, stable sliding-window crops, and a fine-tuned VideoMAE classifier. You can replace each stage without
 editing the analyzer, CLI, or web worker.
 
 ## Module boundaries
@@ -36,6 +36,9 @@ from khoroos.annotations import Detections
 
 
 class MyDetector(Detector):
+    # Used when an analysis leaves detection_confidence unset; 0.30 if not declared.
+    default_confidence = 0.5
+
     def __init__(self, engine):
         self.engine = engine
 
@@ -80,7 +83,12 @@ Existing checkpoint-based models still load their adjacent `model_card.json`.
 
 ## Replace tracking and other stages
 
-A tracker implements two methods and may report `lost_track_count` (default zero):
+Six trackers are available without writing code, through the `tracker` analysis parameter;
+see [trackers](configuration.md#trackers). To use another one, implement the `Tracker`
+interface. A tracker implements two methods and may report `lost_track_count` (default
+zero). A tracker that also wants detections below the analysis confidence threshold sets
+`detection_floor`; the analyzer then runs the detector at that floor and passes every box,
+while bird counts still use the confident ones.
 
 ```python
 from khoroos import Tracker
@@ -117,9 +125,10 @@ artifacts = runner.run("farm.mp4", "results/")
 ```
 
 A tracker receives updates only on detector frames. Use the supplied source timestamps if
-your motion model needs elapsed time. The default tracker factory converts `track_max_age`
-from source frames to tracker updates; custom factories decide how to interpret their own
-algorithm parameters.
+your motion model needs elapsed time. The analysis sets `track_max_age` to
+`track_max_age_seconds` in the video's frames before calling the factory, and the default
+factory converts those frames to tracker updates; custom factories decide how to interpret
+their own algorithm parameters.
 
 `PipelineComponents` also accepts `source_factory`, `tracklet_builder`, `clip_extractor`,
 and `metrics`. These are ordinary callables; their exact contracts and defaults are in
@@ -185,7 +194,7 @@ The usual confidence threshold determines whether that prediction becomes `uncer
 Per-run selection never mutates the cached model. Unknown, empty, or duplicate label lists
 raise `ValueError`. The label `uncertain` is reserved.
 
-Time budgets, timelines, spatial summaries, and population statistics support custom labels.
+Time budgets, timelines, heat maps, and population statistics support custom labels.
 Default metrics are descriptive; no welfare scores, alerts, or reference thresholds are applied.
 Inject a metrics function to compute additional measurements.
 

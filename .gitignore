@@ -51,14 +51,8 @@ htmlcov/
 /site/
 /docs/_build/
 
-# Notebook and training artifacts (keep notebook source files)
+# Notebook and training artifacts
 .ipynb_checkpoints/
-/notebooks/dataset/
-/notebooks/checkpoints/
-/notebooks/outputs/
-/notebooks/results/
-/notebooks/*.zip
-/notebooks/*.tar*
 /runs/
 /wandb/
 /mlruns/
@@ -132,3 +126,11 @@ tempCodeRunnerFile.py
 __marimo__/
 marimo/_static/
 marimo/_lsp/
+
+# Research work kept out of the package repository
+/benchmarks/
+/datasets/
+/notebooks/
+/training/
+/paper/
+/big-broiler*.zip

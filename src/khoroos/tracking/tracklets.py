@@ -141,6 +141,12 @@ def build_tracklets(
 
     first_frame = min(dense)
     last_frame = max(dense)
+    # Coverage counts detections, not interpolated boxes: interpolation fills every gap, so
+    # measured on the dense track every window would look fully covered. The detector runs
+    # on every ``detection_stride``-th frame, starting from a frame the track was seen on.
+    seen = {o.frame_index for o in track.observations}
+    stride = max(1, params.detection_stride)
+    phase = first_frame % stride
 
     tracklets: list[Tracklet] = []
     start = first_frame
@@ -148,7 +154,9 @@ def build_tracklets(
         end = start + window_frames
         indices = [f for f in range(start, end) if f in dense]
 
-        coverage = len(indices) / window_frames
+        detector_frames = range(start + (phase - start) % stride, end, stride)
+        detected = sum(1 for f in detector_frames if f in seen)
+        coverage = detected / max(1, len(detector_frames))
         if coverage < params.min_window_coverage:
             rejects["coverage"] += 1
             start += stride_frames

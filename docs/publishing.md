@@ -49,10 +49,12 @@ uv run ruff check src tests
 
 ## 4. Publish a GitHub release
 
-The current package version is `0.1.0` in `pyproject.toml`.
-In [GitHub Releases](https://github.com/amirivojdan/khoroos/releases/new):
+The tag is `v` plus the package version in `pyproject.toml`; check it with
+`uv run python -c "import khoroos; print(khoroos.__version__)"` (for 0.4.0, the tag is
+`v0.4.0`). In [GitHub Releases](https://github.com/amirivojdan/khoroos/releases/new):
 
-1. Create tag **`v0.1.0`** at the commit containing the reviewed changes.
+1. Create the tag at the commit containing the reviewed changes, and update
+   [CHANGELOG.md](https://github.com/amirivojdan/khoroos/blob/main/CHANGELOG.md) first.
 2. Add release notes and click **Publish release**.
 3. Watch **Actions → Publish to PyPI**. Approve the `pypi` deployment if you configured a reviewer.
 

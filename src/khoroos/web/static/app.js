@@ -24,16 +24,22 @@ const state = {
   setupStage: 'file',     // current step within the opening-screen setup flow
   overlay: null,          // { tracks: Map, predictions: Map } — see buildOverlayIndex
   overlayFrame: null,     // pending requestAnimationFrame handle
+  heat: null,             // the heat map's clips and densities — see setupHeatLayer
 };
 
-const STAGES = [
-  ['probe', 'Reading video'],
-  ['detect', 'Detecting birds'],
-  ['track', 'Following individuals'],
-  ['clips', 'Selecting stable clips'],
-  ['classify', 'Recognising actions'],
-  ['metrics', 'Computing statistics'],
+//: The steps of a run, in order: the pipeline's progress stage, its title, and which of
+//: the chosen models (if any) does the work.
+const RUN_STEPS = [
+  ['probe', 'Read the video', null],
+  ['detect', 'Detect birds', 'detector'],
+  ['track', 'Track each bird', 'tracker'],
+  ['clips', 'Cut a clip around each bird', null],
+  ['classify', 'Recognize behaviors', 'action'],
+  ['metrics', 'Compute statistics', null],
+  ['save', 'Save the results', null],
 ];
+//: Progress stages reported outside the pipeline proper, and the step each belongs to.
+const STAGE_STEP = { queued: 'probe', loading: 'probe', export: 'save', overlay: 'save' };
 
 let GROUP_SLOT = Object.create(null);
 let GROUP_LABEL = Object.create(null);
@@ -44,14 +50,12 @@ function configureGroups(groups) {
   GROUP_LABEL = Object.fromEntries(names.map((name) => [name, prettyLabel(name)]));
 }
 
-// Tracking is identity, not behaviour: a bird keeps one trail colour while its action
+// Tracking is identity, not behaviour: a bird's route keeps one colour while its action
 // box changes colour as classifications change.
 const TRACK_COLOURS = [
   '#00c2e8', '#ffd166', '#ef476f', '#06d6a0', '#a78bfa',
   '#f97316', '#84cc16', '#f472b6', '#38bdf8', '#facc15',
 ];
-const TRACK_TRAIL_SECONDS = 2.0;
-const TRACK_TRAIL_POINTS = 14;
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -142,33 +146,6 @@ function showScreen(name) {
 }
 
 // ---------------------------------------------------------------------------
-// Theme
-// ---------------------------------------------------------------------------
-
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  try { localStorage.setItem('khoroos-theme', theme); } catch { /* private mode */ }
-  if (state.result) renderResults(state.result);
-}
-
-// Restore the last choice, or honour an explicit ?theme= override.
-(function initTheme() {
-  const requested = new URLSearchParams(window.location.search).get('theme');
-  let stored = null;
-  try { stored = localStorage.getItem('khoroos-theme'); } catch { /* private mode */ }
-  const theme = requested || stored;
-  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
-}());
-
-$('#theme-toggle').addEventListener('click', () => {
-  const root = document.documentElement;
-  const dark = root.dataset.theme
-    ? root.dataset.theme === 'dark'
-    : window.matchMedia('(prefers-color-scheme: dark)').matches;
-  applyTheme(dark ? 'light' : 'dark');
-});
-
-// ---------------------------------------------------------------------------
 // Select screen — presets
 // ---------------------------------------------------------------------------
 
@@ -199,6 +176,68 @@ function renderBehaviorOptions() {
     container.appendChild(option);
   }
 }
+
+/** The published detectors, when the server lets the page choose among them. */
+function renderDetectorOptions() {
+  const models = state.config.detector_models || [];
+  const select = $('#opt-detector');
+  const choice = Boolean(state.config.detector_choice && models.length);
+  select.hidden = !choice;
+  $('#detector-fixed').hidden = choice;
+  if (!choice) $('#detector-hint').textContent = '';
+  select.replaceChildren();
+  for (const model of models) {
+    const option = new Option(detectorName(model), model.id);
+    option.title = model.description;
+    select.add(option);
+  }
+  select.value = state.config.default_detector || models[0]?.id || '';
+  describeDetector();
+}
+
+function describeDetector() {
+  const model = selectedDetector();
+  if (!model) return;
+  const size = model.description.split(',')[1]?.split(';')[0]?.trim() || '';
+  const isDefault = model.id === state.config?.default_detector;
+  $('#detector-hint').textContent = `${isDefault ? 'Default. ' : ''}${size}. `
+    + `AP ${model.ap.toFixed(3)} on the ChickenDet `
+    + `test house; default confidence ${model.default_confidence.toFixed(2)}.`;
+  $('#opt-det-conf').placeholder = `default ${model.default_confidence.toFixed(2)}`;
+}
+
+function selectedActionModel() {
+  const id = $('#opt-action-model').value;
+  return (state.config?.action_models || []).find((model) => model.id === id) || null;
+}
+
+/** The published behaviour models, when the server lets the page choose among them. */
+function renderActionOptions() {
+  const models = state.config.action_models || [];
+  const select = $('#opt-action-model');
+  const choice = Boolean(state.config.action_choice && models.length);
+  select.hidden = !choice;
+  $('#action-fixed').hidden = choice;
+  select.replaceChildren();
+  for (const model of models) {
+    const option = new Option(model.description.split(',')[0], model.id);
+    option.title = model.description;
+    select.add(option);
+  }
+  select.value = state.config.default_action_model || models[0]?.id || '';
+  describeActionModel();
+}
+
+function describeActionModel() {
+  const model = selectedActionModel();
+  const isDefault = model?.id === state.config?.default_action_model;
+  $('#action-hint').textContent = model
+    ? `${isDefault ? 'Default. ' : ''}Macro-F1 ${model.macro_f1.toFixed(3)} on the ChickenAct test set, `
+      + `${model.unseen_farm_macro_f1.toFixed(3)} on farms it was not trained on.`
+    : '';
+}
+
+$('#opt-action-model').addEventListener('change', describeActionModel);
 
 function selectedBehaviorClasses() {
   return Array.from($('#opt-action-classes').querySelectorAll('input:checked'),
@@ -438,17 +477,32 @@ $('#start-btn').addEventListener('click', async () => {
   button.textContent = 'Starting…';
   $('#start-error').hidden = true;
 
+  // A video already sent for previews is not uploaded again. One still uploading is
+  // waited for, so the file never goes up twice.
+  let videoId = null;
+  if (preview.staging) {
+    button.textContent = 'Finishing the upload…';
+    try { await preview.staging.promise; } catch { /* upload the file below instead */ }
+  }
+  if (preview.staged) videoId = preview.staged.video_id;
+
   const form = new FormData();
   form.append('preset', state.preset);
   form.append('device', $('#opt-device').value);
-  form.append('file', state.selection.file);
+  if (state.config?.detector_choice) form.append('detector_model', $('#opt-detector').value);
+  if (state.config?.action_choice) form.append('action_model', $('#opt-action-model').value);
+  if (videoId) form.append('video_id', videoId);
+  else form.append('file', state.selection.file);
   const maxSeconds = $('#opt-max-seconds').value;
   if (maxSeconds) form.append('max_seconds', maxSeconds);
   const region = roiParam();
   if (region) form.append('roi', region);
   if (actionClasses.length) form.append('action_classes', actionClasses.join(','));
   form.append('min_confidence', $('#opt-min-conf').value);
-  form.append('detection_confidence', $('#opt-det-conf').value);
+  // Empty means the detector's own threshold, which differs between detectors.
+  const detectionConfidence = $('#opt-det-conf').value.trim();
+  if (detectionConfidence) form.append('detection_confidence', detectionConfidence);
+  form.append('tracker', $('#opt-tracker').value || 'sort');
   // Only sent when the user actually set one, so the preset's own value stands otherwise.
   for (const [selector, field] of Object.entries(BATCH_INPUTS)) {
     const value = $(selector).value.trim();
@@ -464,7 +518,18 @@ $('#start-btn').addEventListener('click', async () => {
   }
 
   try {
-    const job = await api('/jobs', { method: 'POST', body: form });
+    let job;
+    try {
+      job = await api('/jobs', { method: 'POST', body: form });
+    } catch (error) {
+      if (!videoId || !/not found/i.test(error.message)) throw error;
+      // The server's copy expired; send the file itself.
+      preview.staged = null;
+      form.delete('video_id');
+      form.append('file', state.selection.file);
+      job = await api('/jobs', { method: 'POST', body: form });
+    }
+    stopPlayback();
     state.jobId = job.job_id;
     startWatching(job);
   } catch (error) {
@@ -481,47 +546,105 @@ $('#start-btn').addEventListener('click', async () => {
 // ---------------------------------------------------------------------------
 //
 // Stored as 0-1 fractions of the frame, which is what the pipeline and `--roi` both take,
-// so the same region survives a change of recording resolution. The preview frame is
-// decoded from the file the browser already holds — no upload, no server round-trip.
+// so the same region survives a change of recording resolution. The frame it is drawn on
+// is decoded from the file the browser already holds — no upload, no server round-trip —
+// until a detection or tracking preview replaces it with frames Khoroos decoded itself.
 
-//: Drags shorter than this in either axis are treated as a click, which clears the region
-//: rather than creating a sliver nothing can fall inside.
+//: A press that moves less than this (a fraction of the frame) is a click, not a drag.
+const ROI_DRAG_START = 0.01;
+//: Rectangles dragged smaller than this in either direction are dropped.
 const ROI_MIN_SIDE = 0.02;
-
-let roiPreviewUrl = null;
-let roiDragOrigin = null;
 
 const clamp01 = (value) => Math.min(1, Math.max(0, value));
 
-/** The region as the `roi` parameter spells it, or null for the whole frame. */
+/** The region's points while it is a closed polygon (three or more), else null. */
+function regionPoints() {
+  const points = state.roi || [];
+  return points.length >= 3 ? points : null;
+}
+
+/** The region as the `roi` parameter spells it (`x,y;x,y;...`), or null for the whole frame. */
 function roiParam() {
-  const roi = state.roi;
-  if (!roi) return null;
-  return [roi.x1, roi.y1, roi.x2, roi.y2].map((v) => Number(v.toFixed(4))).join(',');
+  const points = regionPoints();
+  if (!points) return null;
+  return points.map(({ x, y }) => `${Number(x.toFixed(4))},${Number(y.toFixed(4))}`).join(';');
+}
+
+/** Area of a polygon of `{x, y}` points, in the same units squared (shoelace formula). */
+function polygonArea(points) {
+  let total = 0;
+  points.forEach((a, i) => {
+    const b = points[(i + 1) % points.length];
+    total += a.x * b.y - b.x * a.y;
+  });
+  return Math.abs(total) / 2;
+}
+
+/** Whether `(x, y)` lies inside the polygon or on its edge (even-odd rule). */
+function pointInPolygon(x, y, points) {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+    const a = points[i];
+    const b = points[j];
+    const cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+    const within = x >= Math.min(a.x, b.x) - 1e-9 && x <= Math.max(a.x, b.x) + 1e-9
+      && y >= Math.min(a.y, b.y) - 1e-9 && y <= Math.max(a.y, b.y) + 1e-9;
+    if (Math.abs(cross) <= 1e-9 && within) return true;
+    if ((a.y > y) !== (b.y > y) && x < a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y)) {
+      inside = !inside;
+    }
+  }
+  return inside;
 }
 
 function renderRoi() {
-  const box = $('#roi-box');
-  const roi = state.roi;
-  box.hidden = !roi;
-  if (roi) {
-    box.style.left = `${roi.x1 * 100}%`;
-    box.style.top = `${roi.y1 * 100}%`;
-    box.style.width = `${(roi.x2 - roi.x1) * 100}%`;
-    box.style.height = `${(roi.y2 - roi.y1) * 100}%`;
-  }
-  const share = roi ? (roi.x2 - roi.x1) * (roi.y2 - roi.y1) : 1;
-  $('#roi-value').textContent = roi
-    ? `x ${roi.x1.toFixed(2)}–${roi.x2.toFixed(2)}  y ${roi.y1.toFixed(2)}–${roi.y2.toFixed(2)}`
-      + `  (${Math.round(share * 100)}% of the frame)`
-    : 'Whole frame';
-  $('#roi-clear').disabled = !roi;
+  const points = state.roi || [];
+  const closed = points.length >= 3;
+  const shape = $('#roi-shape');
+  // An SVG element has no `hidden` property; the attribute is what the stylesheet reads.
+  shape.toggleAttribute('hidden', points.length === 0);
+  const coords = points.map(({ x, y }) => `${(x * 100).toFixed(3)} ${(y * 100).toFixed(3)}`);
+  $('#roi-outline').setAttribute('d', points.length
+    ? `M${coords.join(' L')}${closed ? ' Z' : ''}`
+    : '');
+  // Everything outside the polygon is dimmed: the frame, with the polygon cut out of it.
+  $('#roi-dim').setAttribute('d', closed ? `M0 0 H100 V100 H0 Z M${coords.join(' L')} Z` : '');
+
+  const handles = $('#roi-handles');
+  handles.replaceChildren();
+  points.forEach(({ x, y }, index) => {
+    const handle = document.createElement('div');
+    handle.className = 'roi-handle';
+    handle.dataset.index = String(index);
+    handle.tabIndex = 0;
+    handle.setAttribute('role', 'button');
+    handle.setAttribute('aria-label', `Region point ${index + 1} of ${points.length}. `
+      + 'Drag or use the arrow keys to move it; Delete removes it.');
+    handle.style.left = `${x * 100}%`;
+    handle.style.top = `${y * 100}%`;
+    handles.appendChild(handle);
+  });
+
+  $('#roi-value').textContent = closed
+    ? `${points.length} points, ${Math.round(polygonArea(points) * 100)}% of the frame`
+    : points.length
+      ? `${points.length} point${points.length === 1 ? '' : 's'}: add `
+        + `${3 - points.length} more to close the region`
+      : 'Whole frame';
+  $('#roi-clear').disabled = points.length === 0;
   renderCliCommand();
+  drawPreview();
 }
 
-function setRoi(roi) {
-  state.roi = roi;
+function setRoi(points) {
+  state.roi = points ? [...points] : [];
   renderRoi();
+}
+
+/** A change the user made: redraw, and mark a tracking preview made with the old region. */
+function editRoi(points) {
+  setRoi(points);
+  if (preview.mode === 'tracking') markStale();
 }
 
 function roiPointAt(event) {
@@ -532,27 +655,226 @@ function roiPointAt(event) {
   };
 }
 
-const roiBetween = (a, b) => ({
-  x1: Math.min(a.x, b.x), y1: Math.min(a.y, b.y),
-  x2: Math.max(a.x, b.x), y2: Math.max(a.y, b.y),
-});
+function rectangleCorners(a, b) {
+  const x1 = Math.min(a.x, b.x);
+  const x2 = Math.max(a.x, b.x);
+  const y1 = Math.min(a.y, b.y);
+  const y2 = Math.max(a.y, b.y);
+  return [{ x: x1, y: y1 }, { x: x2, y: y1 }, { x: x2, y: y2 }, { x: x1, y: y2 }];
+}
 
-/**
- * Draw a frame from the chosen file into the preview canvas.
- *
- * Browsers decode fewer containers than PyAV does, so a file Khoroos can analyse may still
- * be unpreviewable here. That is reported as the loss of a convenience, not an error: the
- * analysis is unaffected and `--roi` still works.
- */
+function distanceToSegment(p, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const length = dx * dx + dy * dy;
+  const t = length ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length)) : 0;
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+/** Add a point: in order while the outline is open, then into its nearest edge. */
+function addRoiPoint(point) {
+  const points = [...(state.roi || [])];
+  // A second click on the same spot (a double-click) is not a second point.
+  if (points.some((p) => Math.hypot(p.x - point.x, p.y - point.y) < 0.01)) return;
+  if (points.length < 3) {
+    points.push(point);
+  } else {
+    let best = 0;
+    let bestDistance = Infinity;
+    points.forEach((a, i) => {
+      const distance = distanceToSegment(point, a, points[(i + 1) % points.length]);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = i;
+      }
+    });
+    points.splice(best + 1, 0, point);
+  }
+  editRoi(points);
+}
+
+function removeRoiPoint(index) {
+  const points = [...(state.roi || [])];
+  points.splice(index, 1);
+  editRoi(points);
+}
+
+// One press on the frame: on a point it moves the point, and two quick taps on it remove
+// it; elsewhere a click adds a point and, on a frame with no points yet, a drag draws a
+// rectangle. Taps are counted here because pointer capture sends the browser's own
+// dblclick to the frame rather than to the point.
+const ROI_DOUBLE_TAP_MS = 400;
+let roiGesture = null;
+let roiLastTap = null;
+const roiStage = $('#roi-stage');
+roiStage.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0) return;
+  const handle = event.target.closest('.roi-handle');
+  roiGesture = handle
+    ? { kind: 'point', index: Number(handle.dataset.index), origin: roiPointAt(event), moved: false }
+    : { kind: 'press', origin: roiPointAt(event), rectangle: false };
+  roiStage.setPointerCapture(event.pointerId);
+  event.preventDefault();
+});
+roiStage.addEventListener('pointermove', (event) => {
+  if (!roiGesture) return;
+  const at = roiPointAt(event);
+  if (roiGesture.kind === 'point') {
+    // A tap that wobbles a pixel is still a tap, not a move.
+    if (!roiGesture.moved
+      && Math.hypot(at.x - roiGesture.origin.x, at.y - roiGesture.origin.y) <= ROI_DRAG_START / 2) {
+      return;
+    }
+    roiGesture.moved = true;
+    const points = [...state.roi];
+    points[roiGesture.index] = at;
+    setRoi(points);
+    return;
+  }
+  const moved = Math.hypot(at.x - roiGesture.origin.x, at.y - roiGesture.origin.y);
+  if (!roiGesture.rectangle && moved > ROI_DRAG_START && !(state.roi || []).length) {
+    roiGesture.rectangle = true;
+  }
+  if (roiGesture.rectangle) setRoi(rectangleCorners(roiGesture.origin, at));
+});
+for (const type of ['pointerup', 'pointercancel']) {
+  roiStage.addEventListener(type, (event) => {
+    const gesture = roiGesture;
+    roiGesture = null;
+    if (!gesture) return;
+    if (gesture.kind === 'point') {
+      if (gesture.moved) {
+        roiLastTap = null;
+        if (preview.mode === 'tracking') markStale();
+        return;
+      }
+      const now = performance.now();
+      if (roiLastTap && roiLastTap.index === gesture.index
+        && now - roiLastTap.time < ROI_DOUBLE_TAP_MS) {
+        roiLastTap = null;
+        removeRoiPoint(gesture.index);
+      } else {
+        roiLastTap = { index: gesture.index, time: now };
+      }
+      return;
+    }
+    if (type === 'pointercancel') return;
+    if (gesture.rectangle) {
+      const [a, , c] = rectangleCorners(gesture.origin, roiPointAt(event));
+      const tooSmall = c.x - a.x < ROI_MIN_SIDE || c.y - a.y < ROI_MIN_SIDE;
+      editRoi(tooSmall ? [] : rectangleCorners(gesture.origin, roiPointAt(event)));
+    } else {
+      addRoiPoint(gesture.origin);
+    }
+  });
+}
+roiStage.addEventListener('keydown', (event) => {
+  const handle = event.target.closest('.roi-handle');
+  if (!handle) return;
+  const index = Number(handle.dataset.index);
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    event.preventDefault();
+    removeRoiPoint(index);
+    return;
+  }
+  const step = event.shiftKey ? 0.05 : 0.005;
+  const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[event.key];
+  if (!move) return;
+  event.preventDefault();
+  const points = [...state.roi];
+  points[index] = { x: clamp01(points[index].x + move[0]), y: clamp01(points[index].y + move[1]) };
+  editRoi(points);
+  $(`#roi-handles .roi-handle[data-index="${index}"]`)?.focus();
+});
+$('#roi-clear').addEventListener('click', () => editRoi([]));
+
+// ---------------------------------------------------------------------------
+// Previews
+// ---------------------------------------------------------------------------
+//
+// The frame above the region readout doubles as a preview of the detector and tracker on
+// this video. Two things can be drawn on it:
+//
+// * a detection preview: the detector's boxes on one frame, kept down to a low score
+//   floor so the confidence slider can show any threshold without asking the server again;
+// * a tracking preview: a few seconds detected and tracked as the analysis would, played
+//   back with each track's ID.
+//
+// Both previews need the video on the server. It is uploaded once, on the first preview,
+// and the analysis then reuses that copy instead of uploading the file again.
+
+const PREVIEW_SECONDS = 5;
+const DETECTION_COLOUR = TRACK_COLOURS[0];
+
+const preview = {
+  url: null,          // object URL of the chosen file
+  video: null,        // hidden <video> decoding that file, when the browser can
+  duration: null,     // seconds
+  width: null,        // source frame size in pixels
+  height: null,
+  base: null,         // what is drawn under the overlays (canvas, image or null)
+  mode: 'frame',      // 'frame' | 'detections' | 'tracking'
+  detections: null,   // last detection preview, as the server returned it
+  tracking: null,     // last tracking preview, with decoded frame images
+  position: 0,        // frame shown in the tracking preview
+  timer: null,        // playback timer
+  stale: false,       // settings changed since the shown preview was made
+  staged: null,       // { video_id, ... } once the video is on the server
+  staging: null,      // the upload in progress: { promise, xhr }
+  request: 0,         // newest preview request; older answers are dropped
+  busy: false,        // a preview request is in flight
+};
+
+function previewStatus(text, tone = '') {
+  const element = $('#preview-status');
+  element.textContent = text;
+  element.dataset.tone = tone;
+}
+
+function selectedDetector() {
+  const id = $('#opt-detector').value;
+  return (state.config?.detector_models || []).find((model) => model.id === id) || null;
+}
+
+function detectorName(model) {
+  return model ? model.description.split(',')[0] : 'The detector';
+}
+
+/** The confidence an analysis would use now: the typed one or the detector's default. */
+function currentConfidence() {
+  const typed = parseFloat($('#opt-det-conf').value);
+  if (Number.isFinite(typed)) return typed;
+  const model = selectedDetector();
+  if (model) return model.default_confidence;
+  return preview.detections?.detection_confidence ?? 0.5;
+}
+
+/** Load the chosen file for the frame preview, forgetting everything about the last one. */
 function loadRoiPreview(file) {
-  if (roiPreviewUrl) URL.revokeObjectURL(roiPreviewUrl);
-  roiPreviewUrl = null;
+  stopPlayback();
+  if (preview.staging) preview.staging.xhr.abort();
+  if (preview.staged) {
+    // The server keeps the copy while an analysis of it exists; otherwise it is deleted.
+    fetch(`/api/videos/${preview.staged.video_id}`, { method: 'DELETE' }).catch(() => {});
+  }
+  if (preview.url) URL.revokeObjectURL(preview.url);
+  Object.assign(preview, {
+    url: null, video: null, duration: null, width: null, height: null, base: null,
+    mode: 'frame', detections: null, tracking: null, position: 0, stale: false,
+    staged: null, staging: null, busy: false,
+  });
+  preview.request += 1;
   setRoi(null);
 
   const stage = $('#roi-stage');
   const status = $('#roi-status');
   stage.hidden = true;
   status.hidden = false;
+  $('#preview-time-row').hidden = true;
+  $('#preview-player').hidden = true;
+  $('#preview-confidence-row').hidden = true;
+  previewStatus('');
+  updatePreviewButtons();
 
   if (!file) {
     status.textContent = 'Choose a video to draw a region.';
@@ -560,50 +882,558 @@ function loadRoiPreview(file) {
   }
   status.textContent = 'Reading a frame from the video…';
 
-  roiPreviewUrl = URL.createObjectURL(file);
+  preview.url = URL.createObjectURL(file);
   const video = document.createElement('video');
   video.muted = true;
   video.preload = 'auto';
-  video.src = roiPreviewUrl;
+  video.src = preview.url;
+  preview.video = video;
 
   video.addEventListener('error', () => {
-    status.textContent = 'This video cannot be previewed in the browser, so a region cannot '
-      + 'be drawn here. The analysis itself is unaffected; use --roi on the command line.';
+    if (preview.video !== video) return;
+    preview.video = null;
+    status.textContent = 'This browser cannot show this video, so a region cannot be drawn '
+      + 'until a preview has fetched a frame from Khoroos. The analysis itself is unaffected.';
+  });
+  video.addEventListener('loadedmetadata', () => {
+    if (preview.video !== video) return;
+    setVideoGeometry(video.duration, video.videoWidth, video.videoHeight);
   });
   video.addEventListener('loadeddata', () => {
     // A moment in rather than frame zero: opening frames are often a fade or a blank.
-    video.currentTime = Math.min(1, (video.duration || 2) / 2);
+    if (preview.video === video) showFrameAt(Math.min(1, (video.duration || 2) / 2));
   });
   video.addEventListener('seeked', () => {
-    const canvas = $('#roi-canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d').drawImage(video, 0, 0);
-    stage.hidden = false;
-    status.hidden = true;
-    renderRoi();
-  }, { once: true });
-}
-
-const roiStage = $('#roi-stage');
-roiStage.addEventListener('pointerdown', (event) => {
-  roiDragOrigin = roiPointAt(event);
-  roiStage.setPointerCapture(event.pointerId);
-  event.preventDefault();
-});
-roiStage.addEventListener('pointermove', (event) => {
-  if (roiDragOrigin) setRoi(roiBetween(roiDragOrigin, roiPointAt(event)));
-});
-for (const type of ['pointerup', 'pointercancel']) {
-  roiStage.addEventListener(type, (event) => {
-    if (!roiDragOrigin) return;
-    const roi = roiBetween(roiDragOrigin, roiPointAt(event));
-    roiDragOrigin = null;
-    const tooSmall = roi.x2 - roi.x1 < ROI_MIN_SIDE || roi.y2 - roi.y1 < ROI_MIN_SIDE;
-    setRoi(tooSmall ? null : roi);
+    if (preview.video !== video) return;
+    const copy = document.createElement('canvas');
+    copy.width = video.videoWidth;
+    copy.height = video.videoHeight;
+    copy.getContext('2d').drawImage(video, 0, 0);
+    if (preview.mode === 'frame') {
+      preview.base = copy;
+      showStage();
+      drawPreview();
+    }
   });
 }
-$('#roi-clear').addEventListener('click', () => setRoi(null));
+
+/** Duration and frame size, from the browser or, failing that, from the server. */
+function setVideoGeometry(duration, width, height) {
+  if (Number.isFinite(duration) && duration > 0) preview.duration = duration;
+  if (width && height) {
+    preview.width = width;
+    preview.height = height;
+  }
+  const slider = $('#preview-time');
+  if (preview.duration) {
+    slider.max = String(Math.max(0, preview.duration - 0.05).toFixed(2));
+    $('#preview-time-row').hidden = false;
+  }
+  updatePreviewButtons();
+}
+
+function updateTimeLabel() {
+  $('#preview-time-value').textContent = fmtClock(Number($('#preview-time').value));
+}
+
+function fmtClock(seconds) {
+  const tenths = Math.floor((seconds % 1) * 10);
+  return `${fmtTime(seconds)}.${tenths}`;
+}
+
+/** Show the browser-decoded frame at ``seconds`` (the analysis decodes its own). */
+function showFrameAt(seconds) {
+  $('#preview-time').value = String(seconds);
+  updateTimeLabel();
+  if (preview.video) preview.video.currentTime = seconds;
+}
+
+function updatePreviewButtons() {
+  const ready = Boolean(state.selection) && !preview.busy;
+  $('#preview-detect').disabled = !ready;
+  $('#preview-track').disabled = !ready;
+}
+
+// -- uploading once -----------------------------------------------------------
+
+/** The video's id on the server, uploading it first if this is the first preview. */
+function ensureStaged() {
+  if (preview.staged) return Promise.resolve(preview.staged);
+  if (preview.staging) return preview.staging.promise;
+  const file = state.selection.file;
+  const xhr = new XMLHttpRequest();
+  const promise = new Promise((resolve, reject) => {
+    xhr.open('POST', '/api/videos');
+    xhr.responseType = 'json';
+    xhr.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable) {
+        const share = Math.round((100 * event.loaded) / event.total);
+        previewStatus(`Sending the video to Khoroos for previews (${share}%). `
+          + 'The analysis will reuse this copy.');
+      }
+    });
+    xhr.addEventListener('load', () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
+      else reject(new Error(xhr.response?.detail || `Upload failed (${xhr.status})`));
+    });
+    xhr.addEventListener('error', () => reject(new Error('The upload failed.')));
+    xhr.addEventListener('abort', () => reject(new Error('Upload cancelled.')));
+    const form = new FormData();
+    form.append('file', file);
+    xhr.send(form);
+  });
+  const staging = { promise, xhr };
+  preview.staging = staging;
+  promise.then((video) => {
+    if (preview.staging !== staging) return;
+    preview.staged = video;
+    preview.staging = null;
+    const info = video.video || {};
+    if (!preview.duration || !preview.width) {
+      setVideoGeometry(info.duration_s, info.width, info.height);
+    }
+  }, () => {
+    if (preview.staging === staging) preview.staging = null;
+  });
+  return promise;
+}
+
+function previewBody(extra) {
+  const body = {
+    video_id: preview.staged.video_id,
+    device: $('#opt-device').value || 'auto',
+    preset: state.preset,
+    tracker: $('#opt-tracker').value || undefined,
+    roi: roiParam() || undefined,
+    ...extra,
+  };
+  if (state.config?.detector_choice) body.detector_model = $('#opt-detector').value;
+  // Named so the worker keeps the detector loaded for the analysis that follows.
+  if (state.config?.action_choice) body.action_model = $('#opt-action-model').value;
+  const typed = $('#opt-det-conf').value.trim();
+  if (typed) body.detection_confidence = Number(typed);
+  const batch = $('#opt-det-batch').value.trim();
+  if (batch) body.detection_batch_size = Number(batch);
+  return body;
+}
+
+async function postPreview(path, extra) {
+  const response = await fetch(`/api/preview/${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(previewBody(extra)),
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const payload = await response.json();
+      detail = typeof payload.detail === 'string'
+        ? payload.detail
+        : (payload.detail || []).map((item) => item.msg).join('; ') || detail;
+    } catch { /* not json */ }
+    if (response.status === 404) preview.staged = null;  // expired: upload again next time
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Could not decode a preview frame.'));
+    image.src = url;
+  });
+}
+
+/** Run one preview request, keeping only the newest answer and the buttons in step. */
+async function runPreview(kind, work) {
+  if (!state.selection) return;
+  const request = ++preview.request;
+  preview.busy = true;
+  updatePreviewButtons();
+  try {
+    await ensureStaged();
+    if (request !== preview.request) return;
+    const firstRun = !preview.detections && !preview.tracking;
+    previewStatus(kind === 'tracking'
+      ? `Detecting and tracking ${PREVIEW_SECONDS} s of video…`
+      : 'Detecting birds…');
+    if (firstRun) {
+      $('#preview-status').textContent += ' The first preview also loads the detector, '
+        + 'which can take a while if it has to be downloaded.';
+    }
+    const result = await work(request);
+    if (request !== preview.request || !result) return;
+  } catch (error) {
+    if (request === preview.request) previewStatus(error.message, 'error');
+  } finally {
+    if (request === preview.request) {
+      preview.busy = false;
+      updatePreviewButtons();
+    }
+  }
+}
+
+// -- detection preview --------------------------------------------------------
+
+function runDetection() {
+  return runPreview('detections', async (request) => {
+    const seconds = Number($('#preview-time').value) || 0;
+    const result = await postPreview('detections', { seconds });
+    const image = await loadImage(result.image);
+    if (request !== preview.request) return null;
+    stopPlayback();
+    setVideoGeometry(preview.duration, result.width, result.height);
+    preview.detections = result;
+    preview.base = image;
+    preview.mode = 'detections';
+    preview.stale = false;
+    $('#preview-player').hidden = true;
+    showStage();
+    syncConfidenceSlider();
+    drawPreview();
+    return result;
+  });
+}
+
+function showStage() {
+  $('#roi-stage').hidden = false;
+  $('#roi-status').hidden = true;
+}
+
+/** Counts behind the detection preview's summary, at the confidence now chosen. */
+function detectionCounts(result, confidence) {
+  const roi = regionPoints();
+  let counted = 0;
+  let inside = 0;
+  let weaker = 0;
+  result.boxes.forEach((box, k) => {
+    const score = result.scores[k];
+    if (score >= confidence) {
+      counted += 1;
+      if (insideRegion(box, roi, result.width, result.height)) inside += 1;
+    } else {
+      weaker += 1;
+    }
+  });
+  return { counted, inside, weaker };
+}
+
+function insideRegion(box, roi, width, height) {
+  if (!roi) return true;
+  return pointInPolygon((box[0] + box[2]) / 2 / width, (box[1] + box[3]) / 2 / height, roi);
+}
+
+function describeDetections() {
+  const result = preview.detections;
+  const confidence = currentConfidence();
+  const { counted, inside, weaker } = detectionCounts(result, confidence);
+  const name = detectorName(selectedDetector());
+  const floor = result.score_floor.toFixed(2);
+  let text = `${name} found ${counted} bird${counted === 1 ? '' : 's'} `
+    + `at confidence ${confidence.toFixed(2)} or higher`;
+  text += regionPoints() ? `, ${inside} of them inside the region.` : '.';
+  if (weaker) {
+    text += ` ${weaker} weaker box${weaker === 1 ? '' : 'es'} (scores ${floor} to `
+      + `${confidence.toFixed(2)}) ${weaker === 1 ? 'is' : 'are'} dashed: lowering the `
+      + `confidence would count ${weaker === 1 ? 'it' : 'them'}.`;
+  }
+  if (confidence < result.score_floor) {
+    text += ` Boxes below ${floor} were not kept; run the preview again to see them.`;
+  }
+  text += ` Detection took ${result.runtime_s.toFixed(2)} s.`;
+  if (preview.stale) text += ' The detector has changed since: run the preview again.';
+  previewStatus(text, preview.stale ? 'stale' : '');
+}
+
+// -- confidence slider ----------------------------------------------------------
+
+function syncConfidenceSlider() {
+  const row = $('#preview-confidence-row');
+  row.hidden = preview.mode !== 'detections';
+  const value = currentConfidence();
+  $('#preview-confidence').value = String(value);
+  const typed = $('#opt-det-conf').value.trim();
+  $('#preview-confidence-value').textContent = typed
+    ? value.toFixed(2)
+    : `${value.toFixed(2)} (the detector's default)`;
+  $('#preview-confidence-reset').disabled = !typed;
+}
+
+$('#preview-confidence').addEventListener('input', (event) => {
+  // The slider sets the analysis's own confidence, so what is shown is what will run.
+  $('#opt-det-conf').value = Number(event.target.value).toFixed(2);
+  syncConfidenceSlider();
+  renderCliCommand();
+  drawPreview();
+});
+$('#preview-confidence-reset').addEventListener('click', () => {
+  $('#opt-det-conf').value = '';
+  syncConfidenceSlider();
+  renderCliCommand();
+  drawPreview();
+});
+$('#opt-det-conf').addEventListener('input', () => {
+  syncConfidenceSlider();
+  if (preview.mode === 'tracking') markStale();
+  drawPreview();
+});
+
+// -- tracking preview -----------------------------------------------------------
+
+function runTracking() {
+  return runPreview('tracking', async (request) => {
+    const start = Number($('#preview-time').value) || 0;
+    const result = await postPreview('tracking', {
+      start_seconds: start, duration_seconds: PREVIEW_SECONDS,
+    });
+    const images = await Promise.all(result.frames.map(loadImage));
+    if (request !== preview.request) return null;
+    stopPlayback();
+    result.images = images;
+    result.byFrame = indexTracks(result);
+    preview.tracking = result;
+    preview.mode = 'tracking';
+    preview.position = 0;
+    preview.stale = false;
+    preview.base = images[0] || null;
+    $('#preview-confidence-row').hidden = true;
+    $('#preview-player').hidden = false;
+    $('#preview-scrub').max = String(Math.max(0, images.length - 1));
+    showStage();
+    describeTracking();
+    startPlayback();
+    return result;
+  });
+}
+
+/** For each frame of the clip, the tracks on it. */
+function indexTracks(result) {
+  const byFrame = result.frame_indices.map(() => []);
+  for (const track of result.tracks) {
+    for (const [position, x1, y1, x2, y2] of track.boxes) {
+      byFrame[position].push({ id: track.id, box: [x1, y1, x2, y2] });
+    }
+  }
+  return byFrame;
+}
+
+function describeTracking() {
+  const result = preview.tracking;
+  const summary = result.summary;
+  const stride = state.config?.presets?.[state.preset]?.detection_stride;
+  const seconds = (result.times.at(-1) ?? 0) - (result.times[0] ?? 0);
+  let text = `The ${result.tracker} tracker followed ${summary.tracks} `
+    + `bird${summary.tracks === 1 ? '' : 's'} `
+    + `over ${seconds.toFixed(1)} s (${summary.frames} frames`
+    + `${stride > 1 ? `, every ${ordinal(stride)} frame` : ''}). `
+    + `On average ${summary.mean_tracked_per_frame} birds were tracked and `
+    + `${summary.mean_detected_per_frame} detected per frame. `;
+  const late = summary.tracks_started_late;
+  text += late
+    ? `${late} track${late === 1 ? '' : 's'} began more than a second in: a bird coming `
+      + 'into view, or a track that broke and restarted under a new ID. '
+    : 'No track began after the first second, so no track broke and restarted. ';
+  text += 'Play the clip to check that each ID stays on one bird. ';
+  text += `Took ${result.runtime_s.toFixed(1)} s.`;
+  if (preview.stale) text += ' Settings have changed since: run the preview again to see them.';
+  previewStatus(text, preview.stale ? 'stale' : '');
+}
+
+function ordinal(n) {
+  const suffix = n % 10 === 2 && n % 100 !== 12 ? 'nd'
+    : n % 10 === 3 && n % 100 !== 13 ? 'rd'
+      : n % 10 === 1 && n % 100 !== 11 ? 'st' : 'th';
+  return `${n}${suffix}`;
+}
+
+function showTrackingFrame(position) {
+  const result = preview.tracking;
+  if (!result) return;
+  preview.position = position;
+  preview.base = result.images[position] || null;
+  $('#preview-scrub').value = String(position);
+  const t = result.times[position] ?? 0;
+  $('#preview-clock').textContent = fmtClock(t);
+  drawPreview();
+}
+
+function startPlayback() {
+  stopPlayback();
+  const result = preview.tracking;
+  if (!result || !result.images.length) return;
+  $('#preview-play').textContent = 'Pause';
+  const step = () => {
+    const next = (preview.position + 1) % result.images.length;
+    // Shown for as long as it lasted in the video; the loop restarts after a short pause.
+    const delay = next === 0
+      ? 800
+      : Math.max(15, 1000 * (result.times[next] - result.times[preview.position]));
+    preview.timer = setTimeout(() => {
+      showTrackingFrame(next);
+      step();
+    }, delay);
+  };
+  showTrackingFrame(preview.position);
+  step();
+}
+
+function stopPlayback() {
+  if (preview.timer) clearTimeout(preview.timer);
+  preview.timer = null;
+  $('#preview-play').textContent = 'Play';
+}
+
+$('#preview-play').addEventListener('click', () => {
+  if (preview.timer) stopPlayback();
+  else startPlayback();
+});
+$('#preview-scrub').addEventListener('input', (event) => {
+  stopPlayback();
+  showTrackingFrame(Number(event.target.value));
+});
+$('#preview-back').addEventListener('click', backToFrame);
+
+function backToFrame() {
+  stopPlayback();
+  preview.mode = 'frame';
+  preview.tracking = null;
+  $('#preview-player').hidden = true;
+  previewStatus('');
+  showFrameAt(Number($('#preview-time').value) || 0);
+  if (!preview.video) {
+    preview.base = null;
+    $('#roi-stage').hidden = true;
+    $('#roi-status').hidden = false;
+  }
+}
+
+// -- drawing ----------------------------------------------------------------------
+
+/** Redraw the frame and whatever is shown on it. */
+function drawPreview() {
+  const canvas = $('#roi-canvas');
+  const base = preview.base;
+  if (!base) return;
+  const width = base.naturalWidth || base.width;
+  const height = base.naturalHeight || base.height;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(base, 0, 0);
+  const sourceWidth = preview.width || width;
+  const scale = width / sourceWidth;
+  // Sized in screen pixels, so lines and labels read the same at any frame size or zoom.
+  const shown = canvas.getBoundingClientRect().width || width;
+  const line = Math.max(1, width / shown);
+  preview.labels = shown >= 480;
+
+  if (preview.mode === 'detections' && preview.detections) {
+    drawDetections(ctx, scale, line);
+    describeDetections();
+  } else if (preview.mode === 'tracking' && preview.tracking) {
+    drawTracking(ctx, scale, line);
+  }
+}
+
+function strokeBox(ctx, box, scale, colour, line, dashed = false) {
+  const [x1, y1, x2, y2] = box.map((value) => value * scale);
+  ctx.save();
+  if (dashed) ctx.setLineDash([4 * line, 3 * line]);
+  ctx.lineWidth = line * 3;
+  ctx.strokeStyle = 'rgba(0,0,0,.6)';
+  ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+  ctx.lineWidth = line * 1.5;
+  ctx.strokeStyle = colour;
+  ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+  ctx.restore();
+}
+
+function labelBox(ctx, box, scale, text, fill, line) {
+  const size = Math.round(11 * line);
+  ctx.save();
+  ctx.font = `600 ${size}px ui-monospace, Menlo, monospace`;
+  const width = ctx.measureText(text).width + size * 0.6;
+  const x = Math.max(0, box[0] * scale);
+  const y = Math.max(0, box[1] * scale - size * 1.4);
+  ctx.fillStyle = fill;
+  ctx.fillRect(x, y, width, size * 1.4);
+  ctx.fillStyle = contrastText(fill);
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + size * 0.3, y + size * 0.72);
+  ctx.restore();
+}
+
+function drawDetections(ctx, scale, line) {
+  if (!$('#layer-detections').checked) return;
+  const result = preview.detections;
+  const confidence = currentConfidence();
+  const labelled = preview.labels && result.boxes.length <= 60;
+  result.boxes.forEach((box, k) => {
+    const score = result.scores[k];
+    const inside = insideRegion(box, regionPoints(), result.width, result.height);
+    ctx.globalAlpha = inside ? 1 : 0.45;
+    if (score >= confidence) {
+      strokeBox(ctx, box, scale, DETECTION_COLOUR, line);
+      if (labelled) labelBox(ctx, box, scale, score.toFixed(2), DETECTION_COLOUR, line);
+    } else {
+      strokeBox(ctx, box, scale, 'rgba(255,255,255,.9)', line, true);
+    }
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawTracking(ctx, scale, line) {
+  const result = preview.tracking;
+  const position = preview.position;
+  if ($('#layer-detections').checked) {
+    // What the tracker was given, under the tracks it made of them.
+    const { boxes } = result.detections[position] || { boxes: [] };
+    for (const box of boxes) strokeBox(ctx, box, scale, 'rgba(255,255,255,.8)', line * 0.7, true);
+  }
+  for (const { id, box } of result.byFrame[position] || []) {
+    const colour = trackColour(id);
+    strokeBox(ctx, box, scale, colour, line);
+    if (preview.labels) labelBox(ctx, box, scale, `#${id}`, colour, line);
+  }
+}
+
+window.addEventListener('resize', debounce(drawPreview, 150));
+
+// -- what changes a preview -------------------------------------------------------
+
+function markStale() {
+  if (preview.mode === 'frame' || preview.stale) return;
+  preview.stale = true;
+  if (preview.mode === 'tracking') describeTracking();
+  else drawPreview();
+}
+
+$('#preview-detect').addEventListener('click', runDetection);
+$('#preview-track').addEventListener('click', runTracking);
+$('#preview-time').addEventListener('input', (event) => {
+  updateTimeLabel();
+  if (preview.mode === 'tracking') backToFrame();
+  if (preview.video) preview.video.currentTime = Number(event.target.value);
+});
+$('#preview-time').addEventListener('change', () => {
+  // Once a detection preview is showing, moving to another frame detects there too.
+  if (preview.mode === 'detections') runDetection();
+});
+$('#layer-detections').addEventListener('change', drawPreview);
+$('#opt-detector').addEventListener('change', () => {
+  describeDetector();
+  syncConfidenceSlider();
+  if (preview.mode === 'detections') runDetection();
+  else markStale();
+});
+for (const id of ['#opt-tracker', '#opt-device', '#opt-det-batch']) {
+  $(id).addEventListener('change', markStale);
+}
+$('#preset-options').addEventListener('change', markStale);
 
 // ---------------------------------------------------------------------------
 // Command-line echo
@@ -616,8 +1446,8 @@ $('#roi-clear').addEventListener('click', () => setRoi(null));
 //: Form fields with a dedicated flag. Every one is spelled the same on the command line
 //: with dashes for underscores, which `tests/test_web.py` checks against `--help`.
 const CLI_FLAGS = [
-  'preset', 'device', 'max_seconds', 'min_confidence', 'detection_confidence',
-  'detection_batch_size', 'action_batch_size', 'roi',
+  'preset', 'device', 'detector_model', 'action_model', 'max_seconds', 'min_confidence',
+  'detection_confidence', 'tracker', 'detection_batch_size', 'action_batch_size', 'roi',
 ];
 
 //: Analysis parameters with no flag of their own, passed through `--set`.
@@ -645,6 +1475,13 @@ function buildCliCommand() {
   // Always stated, never inherited: the reader's KHOROOS_DEVICE need not match this server's.
   flag('preset', state.preset);
   flag('device', $('#opt-device').value || 'auto');
+  // Stated for the same reason: the reader's KHOROOS_DETECTOR_MODEL may differ.
+  if (state.config?.detector_choice && $('#opt-detector').value) {
+    flag('detector_model', $('#opt-detector').value);
+  }
+  if (state.config?.action_choice && $('#opt-action-model').value) {
+    flag('action_model', $('#opt-action-model').value);
+  }
 
   const maxSeconds = $('#opt-max-seconds').value.trim();
   if (maxSeconds) flag('max_seconds', maxSeconds);
@@ -653,7 +1490,10 @@ function buildCliCommand() {
   if (region) flag('roi', region);
 
   flag('min_confidence', $('#opt-min-conf').value);
-  flag('detection_confidence', $('#opt-det-conf').value);
+  const detectionConfidence = $('#opt-det-conf').value.trim();
+  if (detectionConfidence) flag('detection_confidence', detectionConfidence);
+  const tracker = $('#opt-tracker').value;
+  if (tracker && tracker !== (state.config?.default_tracker || 'sort')) flag('tracker', tracker);
 
   // Empty means "whatever the preset says", which is equally true of an absent flag.
   for (const [selector, field] of Object.entries(BATCH_INPUTS)) {
@@ -754,7 +1594,8 @@ function startWatching(job) {
   $('#running-device').textContent = `Run on: ${job.device || state.config.device}`;
   $('#running-file').textContent = job.filename;
   $('#running-title').textContent = 'Analysing';
-  renderStages('probe');
+  state.run = { job };
+  renderRunSteps(null);
 
   if (state.eventSource) state.eventSource.close();
   const source = new EventSource(`/api/jobs/${job.job_id}/events`);
@@ -794,24 +1635,93 @@ function updateProgress(status) {
   $('#progress-fill').style.width = `${pct}%`;
   $('#progress-pct').textContent = `${pct}%`;
   $('.progress-track').setAttribute('aria-valuenow', pct);
-  $('#running-message').textContent = status.message || '';
+  // The step list shows what is happening; this line is kept for failures.
+  $('#running-message').textContent = '';
 
   const eta = status.detail && status.detail.eta_s;
   $('#progress-eta').textContent = eta
     ? `about ${fmtDuration(eta)} remaining`
     : (status.state === 'running' ? 'estimating…' : '');
 
-  renderStages(status.stage);
+  renderRunSteps(status);
 }
 
-function renderStages(activeStage) {
-  const activeIndex = STAGES.findIndex(([key]) => key === activeStage);
-  $('#stage-list').innerHTML = STAGES.map(([key, label], index) => {
-    let cls = 'stage';
-    if (activeIndex >= 0 && index < activeIndex) cls += ' is-done';
-    if (key === activeStage) cls += ' is-active';
-    return `<li class="${cls}"><span class="dot"></span>${label}</li>`;
-  }).join('');
+/** What one progress update says about its step, in a few words, and how far it is. */
+function stepDetail(stage, status) {
+  const detail = status.detail || {};
+  if (stage === 'probe' && detail.video) {
+    const video = detail.video;
+    return [`${video.width}×${video.height}, ${Math.round(video.fps)} fps, `
+      + `${fmtDuration(video.duration_s)}`, null];
+  }
+  if (stage === 'detect' && detail.frames_total) {
+    return [`${detail.frames_done} of ${detail.frames_total} frames`
+      + `${detail.fps ? ` · ${detail.fps.toFixed(1)} frames/s` : ''}`,
+    detail.frames_done / detail.frames_total];
+  }
+  if (stage === 'track' && detail.n_tracks !== undefined) {
+    return [`${detail.n_tracks} bird${detail.n_tracks === 1 ? '' : 's'} tracked`, null];
+  }
+  if (stage === 'clips' && detail.n_tracklets !== undefined) {
+    return [`${detail.n_tracklets} clip${detail.n_tracklets === 1 ? '' : 's'}`, null];
+  }
+  if (stage === 'classify' && detail.clips_total) {
+    return [`${detail.clips_done} of ${detail.clips_total} clips`
+      + `${detail.clips_per_s ? ` · ${detail.clips_per_s.toFixed(1)} clips/s` : ''}`,
+    detail.clips_done / detail.clips_total];
+  }
+  return [status.message || '', null];
+}
+
+/** Display name of the model a step uses, for the job being watched. */
+function stepModel(kind) {
+  const job = state.run?.job || {};
+  const config = state.config || {};
+  if (kind === 'tracker') return job.tracker || config.default_tracker || 'sort';
+  if (kind === 'detector') {
+    const id = job.detector_model || config.default_detector;
+    const model = (config.detector_models || []).find((item) => item.id === id);
+    return model ? detectorName(model) : id || '';
+  }
+  if (kind === 'action') {
+    const id = job.action_model || config.default_action_model;
+    const model = (config.action_models || []).find((item) => item.id === id);
+    return model ? model.description.split(',')[0] : id || '';
+  }
+  return '';
+}
+
+/** Say which step the run is on, with the model doing it and its progress. */
+function renderRunSteps(status) {
+  const stage = status ? (STAGE_STEP[status.stage] || status.stage) : 'probe';
+  const index = RUN_STEPS.findIndex(([key]) => key === stage);
+  const line = $('#run-step');
+  line.replaceChildren();
+  if (index < 0) return;
+  const [, title, kind] = RUN_STEPS[index];
+
+  const count = document.createElement('span');
+  count.className = 'run-step-count';
+  count.textContent = `Step ${index + 1} of ${RUN_STEPS.length}`;
+  const name = document.createElement('strong');
+  name.textContent = title;
+  line.append(count, ' ', name);
+  const model = kind ? stepModel(kind) : '';
+  if (model) {
+    const chip = document.createElement('span');
+    chip.className = 'run-step-model';
+    chip.textContent = model;
+    line.append(' ', chip);
+  }
+  const [text] = !status || status.stage === 'loading' || status.stage === 'queued'
+    ? [status?.message || '']
+    : stepDetail(status.stage, status);
+  if (text) {
+    const detail = document.createElement('span');
+    detail.className = 'run-step-detail';
+    detail.textContent = text;
+    line.append(detail);
+  }
 }
 
 async function loadResult(jobId) {
@@ -836,6 +1746,7 @@ async function loadResult(jobId) {
 function renderResults(result) {
   configureGroups(result.metrics.behaviour_groups || {});
   const metrics = result.metrics || {};
+  renderRunNotes(result);
   renderKpis(result, metrics);
   setupPlayer(result);
   renderLegend();
@@ -843,10 +1754,32 @@ function renderResults(result) {
   drawBirdTimeline();
   renderBudget(metrics);
   renderPopulation(metrics);
-  renderSpatial(metrics, result);
+  setupHeatLayer(result);
   renderBouts(metrics);
   renderExports();
   renderParams(result);
+}
+
+/** The run's warnings, and what went wrong after it (exports, the annotated video). */
+function renderRunNotes(result) {
+  const box = $('#run-notes');
+  const show = (problems) => {
+    const notes = [...(result.warnings || []), ...problems];
+    box.hidden = notes.length === 0;
+    if (!notes.length) return;
+    const title = document.createElement('strong');
+    title.textContent = 'Notes on this run';
+    const list = document.createElement('ul');
+    for (const note of notes) list.appendChild(document.createElement('li')).textContent = note;
+    const body = document.createElement('div');
+    body.append(title, list);
+    box.replaceChildren(body);
+  };
+  show([]);
+  const jobId = state.jobId;
+  api(`/jobs/${jobId}`)
+    .then((status) => { if (state.jobId === jobId) show(status.problems || []); })
+    .catch(() => { /* the warnings alone are shown */ });
 }
 
 function escapeHtml(text) {
@@ -898,8 +1831,8 @@ function renderKpis(result, metrics) {
 function setupPlayer(result) {
   const player = $('#player');
   $('#player-roi-hint').hidden = !result.params?.roi;
-  // renderResults() re-runs on a theme change; reloading the source then would restart
-  // playback and lose the annotated choice, so the video is only (re)pointed at a job
+  // renderResults() runs again for every result loaded; reloading the source then would
+  // restart playback and lose the annotated choice, so the video is only (re)pointed at a job
   // when the job itself changes.
   if (player._jobId !== state.jobId) {
     player._jobId = state.jobId;
@@ -926,7 +1859,7 @@ function setupPlayer(result) {
     }
   }).catch(() => { /* status unavailable */ });
 
-  // renderResults() runs again on every theme change, so listeners are attached once.
+  // renderResults() runs again for every result loaded, so listeners are attached once.
   if (player._wired) {
     drawPlayerOverlay();
     return;
@@ -946,6 +1879,12 @@ function setupPlayer(result) {
     player.addEventListener(event, drawPlayerOverlay);
   });
   $('#tracks-switch').addEventListener('change', drawPlayerOverlay);
+  $('#routes-switch').addEventListener('change', drawPlayerOverlay);
+  $('#heat-switch').addEventListener('change', () => {
+    updateLayerControls();
+    drawPlayerOverlay();
+  });
+  wireLayerPointer();
 
   // The SVG charts are drawn at a measured pixel width, so unlike the canvases they do
   // not simply re-flow — they have to be rebuilt when the column width changes. Guarded
@@ -975,7 +1914,6 @@ function redrawCharts() {
   // rather than redrawing it against a fallback width it would then keep.
   if ($('#chart-budget').clientWidth) renderBudget(metrics);
   renderPopulation(metrics);
-  renderSpatial(metrics, state.result);
   renderBouts(metrics);
 }
 
@@ -1010,6 +1948,7 @@ function setFocusTrack(trackId) {
     chip.innerHTML = `Following bird #${trackId} <button type="button" aria-label="Clear">×</button>`;
     chip.querySelector('button').onclick = () => setFocusTrack(null);
   }
+  if (state.overlay) state.overlay.hover = null;
   drawBirdTimeline();
   drawPlayerOverlay();
   renderBudget(state.result.metrics);
@@ -1038,19 +1977,8 @@ function buildOverlayIndex(result) {
     });
   }
 
-  // Uncertain windows are excluded from the overlay entirely. An uncertain result is the
-  // absence of a finding, and painting one on the footage invites it to be read as a
-  // behaviour that was observed. It stays in the timelines and the budget, where it is
-  // reported as uncertain time rather than shown against an individual bird.
-  const predictions = new Map();
-  for (const prediction of result.predictions || []) {
-    if (prediction.uncertain) continue;
-    if (!predictions.has(prediction.track_id)) predictions.set(prediction.track_id, []);
-    predictions.get(prediction.track_id).push(prediction);
-  }
-  for (const list of predictions.values()) list.sort((a, b) => a.start_s - b.start_s);
-
-  state.overlay = { tracks, predictions };
+  // Each moment of a track belongs to one clip, by the rule the time budget uses.
+  state.overlay = { tracks, predictions: behaviourIndex(result.predictions || []) };
 }
 
 /** Index of the last entry at or before `t`, or -1. */
@@ -1094,17 +2022,15 @@ function boxAt(entry, t) {
 }
 
 /** The classified window covering `t` for one track, or null between windows. */
+/**
+ * The confident behaviour to draw on a track at `t`, or null. A moment that belongs to an
+ * uncertain clip shows nothing: an uncertain result is the absence of a finding, and
+ * painting one on the footage invites it to be read as a behaviour that was observed. It
+ * stays in the timelines and the budget, reported as uncertain time.
+ */
 function predictionAt(trackId, t) {
-  const list = state.overlay.predictions.get(trackId);
-  if (!list) return null;
-  let low = 0;
-  let high = list.length - 1;
-  let found = null;
-  while (low <= high) {
-    const mid = (low + high) >> 1;
-    if (list[mid].start_s <= t) { found = list[mid]; low = mid + 1; } else { high = mid - 1; }
-  }
-  return found && t < found.end_s ? found : null;
+  const prediction = behaviourAt(state.overlay.predictions, trackId, t);
+  return prediction && !prediction.uncertain ? prediction : null;
 }
 
 /**
@@ -1156,30 +2082,6 @@ function stopOverlayLoop() {
   state.overlayFrame = null;
 }
 
-function drawTrackTrail(ctx, entry, trackId, t, fit, opacity) {
-  const colour = trackColour(trackId);
-  for (let index = TRACK_TRAIL_POINTS - 1; index >= 0; index -= 1) {
-    const age = (index / (TRACK_TRAIL_POINTS - 1)) * TRACK_TRAIL_SECONDS;
-    const box = boxAt(entry, t - age);
-    if (!box) continue;
-
-    const freshness = 1 - index / TRACK_TRAIL_POINTS;
-    const size = Math.round(3 + freshness * 6);
-    const x = Math.round(fit.offsetX + ((box[0] + box[2]) / 2) * fit.scale);
-    const y = Math.round(fit.offsetY + ((box[1] + box[3]) / 2) * fit.scale);
-
-    // Square trail pixels echo the interface artwork; the dark under-pixel keeps pale
-    // colours visible over litter and white plumage.
-    ctx.globalAlpha = opacity * freshness * 0.42;
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(x - size / 2 - 1, y - size / 2 - 1, size + 2, size + 2);
-
-    ctx.globalAlpha = opacity * (0.12 + freshness * 0.88);
-    ctx.fillStyle = colour;
-    ctx.fillRect(x - size / 2, y - size / 2, size, size);
-  }
-}
-
 function drawActionBox(ctx, box, trackId, prediction, fit, focused, opacity) {
   const colour = colourFor(prediction.label);
   const x = fit.offsetX + box[0] * fit.scale;
@@ -1213,26 +2115,40 @@ function drawActionBox(ctx, box, trackId, prediction, fit, focused, opacity) {
 }
 
 /** Draw the saved analysis region in the displayed picture, excluding letterboxing. */
+/** A saved region as `{x, y}` points: polygon points, or an older result's rectangle. */
+function savedRegion(roi) {
+  if (!Array.isArray(roi) || !roi.length) return null;
+  if (typeof roi[0] === 'number') {
+    const [x1, y1, x2, y2] = roi;
+    return [{ x: x1, y: y1 }, { x: x2, y: y1 }, { x: x2, y: y2 }, { x: x1, y: y2 }];
+  }
+  return roi.map(([x, y]) => ({ x, y }));
+}
+
 function drawPlayerRoi(ctx, roi, fit) {
-  if (!roi) return;
+  const points = savedRegion(roi);
+  if (!points) return;
   const pictureWidth = fit.width - 2 * fit.offsetX;
   const pictureHeight = fit.height - 2 * fit.offsetY;
-  const [x1, y1, x2, y2] = roi;
-  const x = fit.offsetX + x1 * pictureWidth;
-  const y = fit.offsetY + y1 * pictureHeight;
-  const width = (x2 - x1) * pictureWidth;
-  const height = (y2 - y1) * pictureHeight;
 
   ctx.save();
   ctx.globalAlpha = 1;
+  ctx.beginPath();
+  points.forEach(({ x, y }, index) => {
+    const px = fit.offsetX + x * pictureWidth;
+    const py = fit.offsetY + y * pictureHeight;
+    if (index) ctx.lineTo(px, py);
+    else ctx.moveTo(px, py);
+  });
+  ctx.closePath();
   // A dark under-stroke keeps the region visible over pale birds and bright litter.
   ctx.strokeStyle = '#000000';
   ctx.lineWidth = 4;
-  ctx.strokeRect(x, y, width, height);
+  ctx.stroke();
   ctx.strokeStyle = '#67e8f9';
   ctx.lineWidth = 2;
   ctx.setLineDash([8, 5]);
-  ctx.strokeRect(x, y, width, height);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -1242,6 +2158,7 @@ function drawPlayerOverlay() {
   if (!canvas || !player || !state.overlay || !state.result) return;
 
   const fit = videoFit(player, canvas);
+  state.overlay.fit = fit;
   if (!fit) return;
 
   const ratio = window.devicePixelRatio || 1;
@@ -1257,7 +2174,15 @@ function drawPlayerOverlay() {
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, fit.width, fit.height);
 
+  if (heatShown()) drawHeatLayer(ctx, fit);
   drawPlayerRoi(ctx, state.result.params?.roi, fit);
+  if ($('#routes-switch').checked) {
+    // Faded while one bird is followed, so its own route stands out.
+    ctx.globalAlpha = state.focusTrack !== null ? 0.35 : 1;
+    ctx.drawImage(videoRoutes(fit, ratio).canvas, 0, 0, fit.width, fit.height);
+    ctx.globalAlpha = 1;
+    if (state.overlay.hover) drawRouteHighlight(ctx, state.overlay.hover, fit);
+  }
   if (!$('#tracks-switch').checked) return;
 
   const t = player.currentTime;
@@ -1266,24 +2191,37 @@ function drawPlayerOverlay() {
   ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.textBaseline = 'alphabetic';
 
+  const followed = state.focusTrack !== null ? state.overlay.tracks.get(state.focusTrack) : null;
+  if (followed) drawWholeRoute(ctx, state.focusTrack, t, fit);
+
+  // The downloaded annotated video already burns markers and action boxes into its frames,
+  // so none are drawn over that version.
+  if ($('#overlay-switch').checked) return;
   for (const [trackId, entry] of state.overlay.tracks) {
     const box = boxAt(entry, t);
     if (!box) continue;
-
     const focused = state.focusTrack === trackId;
-    const dimmed = state.focusTrack !== null && !focused;
-
-    const opacity = dimmed ? 0.22 : 1;
-    drawTrackTrail(ctx, entry, trackId, t, fit, opacity);
-
-    // The downloaded annotated video already burns action boxes into its frames. Keep
-    // the live trails, but do not draw a duplicate action box over that version.
+    const opacity = state.focusTrack !== null && !focused ? 0.22 : 1;
     const prediction = predictionAt(trackId, t);
-    if (prediction && !$('#overlay-switch').checked) {
-      drawActionBox(ctx, box, trackId, prediction, fit, focused, opacity);
-    }
-    ctx.globalAlpha = 1;
+    if (prediction) drawActionBox(ctx, box, trackId, prediction, fit, focused, opacity);
+    // Every tracked bird gets a marker, classified or not, so each detection shows.
+    drawTrackMarker(ctx, box, trackId, fit, opacity);
   }
+  ctx.globalAlpha = 1;
+}
+
+/** A square at the centre of a tracked bird's box, in its track's colour. */
+function drawTrackMarker(ctx, box, trackId, fit, opacity) {
+  const size = 8;
+  const x = Math.round(fit.offsetX + ((box[0] + box[2]) / 2) * fit.scale);
+  const y = Math.round(fit.offsetY + ((box[1] + box[3]) / 2) * fit.scale);
+  // The dark under-square keeps pale colours visible over litter and white plumage.
+  ctx.globalAlpha = opacity * 0.6;
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(x - size / 2 - 1, y - size / 2 - 1, size + 2, size + 2);
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = trackColour(trackId);
+  ctx.fillRect(x - size / 2, y - size / 2, size, size);
   ctx.globalAlpha = 1;
 }
 
@@ -1363,13 +2301,9 @@ function drawBirdTimeline() {
   const canvas = $('#timeline-birds');
   if (!canvas.clientWidth || !state.result) return;
   const duration = state.result.video.duration_s;
-  const predictions = state.result.predictions || [];
-
-  const byTrack = new Map();
-  predictions.forEach((p) => {
-    if (!byTrack.has(p.track_id)) byTrack.set(p.track_id, []);
-    byTrack.get(p.track_id).push(p);
-  });
+  // Each clip's share of time, as the budget counts it, so overlapping clips do not paint
+  // over each other.
+  const byTrack = state.overlay?.predictions || behaviourIndex(state.result.predictions || []);
   const trackIds = Array.from(byTrack.keys()).sort((a, b) => a - b);
 
   // Each row is a tap target — "click a row to follow that bird" — so a finger gets a
@@ -1399,9 +2333,9 @@ function drawBirdTimeline() {
     ctx.fillRect(0, y + 1, width, rowHeight - 3);
 
     ctx.globalAlpha = dimmed ? 0.25 : 1;
-    byTrack.get(trackId).forEach((p) => {
-      const x1 = (p.start_s / duration) * width;
-      const x2 = (p.end_s / duration) * width;
+    byTrack.get(trackId).forEach(({ p, start, end }) => {
+      const x1 = (start / duration) * width;
+      const x2 = (end / duration) * width;
       ctx.fillStyle = colourFor(p.label);
       ctx.fillRect(x1, y + 1, Math.max(1.5, x2 - x1 - 1), rowHeight - 3);
     });
@@ -1477,9 +2411,8 @@ function niceStep(raw) {
       const y = event.clientY - rect.top;
       const row = canvas._rows.find((r) => y >= r.y && y < r.y + r.height);
       if (row) {
-        const hit = (state.result.predictions || []).find(
-          (p) => p.track_id === row.trackId && time >= p.start_s && time < p.end_s,
-        );
+        // The clip the row shows at this moment, by the budget's rule.
+        const hit = state.overlay && behaviourAt(state.overlay.predictions, row.trackId, time);
         if (hit) {
           showTooltip(event, `Bird #${hit.track_id}`, [
             ['Behaviour', prettyLabel(hit.label)],
@@ -1620,7 +2553,7 @@ function buildBudgetTable(entries) {
     <tr>
       <td><span class="swatch-cell">
         <span class="legend-swatch" style="background:${colourFor(label)}"></span>
-        ${prettyLabel(label)}</span></td>
+        ${escapeHtml(prettyLabel(label))}</span></td>
       <td>${escapeHtml(GROUP_LABEL[groupOf(label)] || '—')}</td>
       <td class="num">${fmtPct(values.share)}</td>
       <td class="num">${values.seconds ? values.seconds.toFixed(0) : '—'}</td>
@@ -1741,85 +2674,510 @@ function niceCeil(value) {
   return Math.ceil(value / magnitude) * magnitude;
 }
 
-/** Heatmap: continuous magnitude, so a single-hue sequential ramp with a scale legend. */
-function renderSpatial(metrics, result) {
-  const container = $('#chart-spatial');
-  const spatial = metrics.spatial;
-  if (!spatial || !spatial.counts) {
-    emptyChart(container, 'No spatial data available.');
-    return;
+// -- layers on the video: heat map and routes ---------------------------------------
+//
+// The video's own picture is the map: switches above the player lay a heat map of where
+// birds spent their time, every bird's route, or both over the footage, under the live
+// boxes. Following a bird draws its whole route, coloured by what it was doing. All of
+// it is drawn from `result.tracks` and `result.predictions`, so any saved result has it.
+//
+// Each classified clip adds its share of bird-time — overlapping clips split as in the time
+// budget — to the heat map as a soft spot centred on its box and sized from it, in a
+// single-hue sequential ramp with a scale legend. The picker shows one behaviour's time
+// instead of all of it, and the slider sets how far spots spread.
+
+//: Source pixels per density bin. Coarse bins, smoothed and scaled up, look the same as
+//: fine ones at a fraction of the work.
+const HEAT_BIN = 8;
+//: A clip's spot spreads (one Gaussian sigma) over this fraction of its bird's size, by
+//: default; the Smoothing slider sets it from 0.1 to 1.
+const HEAT_SPREAD = 0.3;
+let heatSpread = HEAT_SPREAD;
+const HEAT_RAMP = ['--seq-200', '--seq-300', '--seq-400', '--seq-500', '--seq-600', '--seq-700'];
+//: The heat lies over moving footage, so it stays a little see-through even where hottest.
+const HEAT_OPACITY = 0.85;
+//: How near the pointer, in CSS pixels, a point of the followed bird's route counts as there.
+const ROUTE_PICK_RADIUS = 14;
+//: How near the pointer, in CSS pixels, a route has to pass to be picked.
+const ROUTES_PICK_RADIUS = 8;
+//: The video's own controls sit along the bottom of the player; the layers do not answer there.
+const PLAYER_CONTROLS_HEIGHT = 48;
+
+/** Prepare the heat map's clips and picker for a newly loaded result. */
+function setupHeatLayer(result) {
+  const effective = effectiveIntervals(result.predictions || []);
+  const totals = new Map();
+  for (const { p, seconds } of effective) {
+    if (!p.uncertain) totals.set(p.label, (totals.get(p.label) || 0) + seconds);
   }
-  const counts = spatial.counts;
-  const max = Math.max(...counts.flat());
-  if (max === 0) {
-    emptyChart(container, 'No observations to map.');
-    return;
+  const classes = result.model?.classes || [];
+  const labels = [...totals.keys()].sort((a, b) => {
+    const ia = classes.indexOf(a);
+    const ib = classes.indexOf(b);
+    return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib) || a.localeCompare(b);
+  });
+  // All bird-time is every tracked bird's, classified or not; a behaviour's comes from the
+  // clips that labelled it, so it covers only the birds that had a clip classified.
+  const step = (result.params?.detection_stride || 1) / (result.video?.fps || 25);
+  const presence = presenceSpots(result.tracks || [], step);
+  state.heat = { selected: '', effective, presence, cache: new Map() };
+  const select = $('#heat-behaviour');
+  select.replaceChildren(new Option('All tracked birds', ''));
+  for (const label of labels) {
+    select.add(new Option(`${prettyLabel(label)} (${fmtDuration(totals.get(label))})`, label));
   }
+  select.value = '';
+  $('#heat-picker').hidden = !labels.length;
+  // Without a tracked bird there is nothing to map; the switch is kept for the next result.
+  $('#heat-switch-wrap').hidden = !presence.length;
+  updateLayerControls();
+}
 
-  const aspect = result.video.height / result.video.width;
-  const width = chartWidth(container, 420);
-  // The map is locked to the camera's aspect ratio, so filling a wide column would make
-  // it taller than the charts beside it. Past the cap it stops growing and centres.
-  let plotW = width - 8;
-  let plotH = Math.round(plotW * aspect);
-  if (plotH > 320) {
-    plotH = 320;
-    plotW = Math.round(plotH / aspect);
-  }
-  const plotX = Math.round((width - plotW) / 2);
-  // Cells are rectangular, matching the camera's aspect ratio — square cells would
-  // misrepresent where in the house each observation happened.
-  const cellW = plotW / spatial.grid;
-  const cellH = plotH / spatial.grid;
-  const height = plotH + 42;
+function heatShown() {
+  return $('#heat-switch').checked && Boolean(state.heat?.presence.length);
+}
 
-  const ramp = ['--seq-100', '--seq-200', '--seq-300', '--seq-400', '--seq-500', '--seq-600', '--seq-700']
-    .map(cssVar);
+/** Show the heat map's controls and grey the footage while the heat map is on. */
+function updateLayerControls() {
+  const on = heatShown();
+  $('#heat-controls').hidden = !on;
+  // The scene in grey, so the blue heat reads over any lighting.
+  $('#player').classList.toggle('is-heat', on);
+  if (!on) return;
+  const behaviour = state.heat.selected;
+  $('#heat-less').textContent = `less ${behaviour ? prettyLabel(behaviour).toLowerCase() : 'bird-time'}`;
+  $('#heat-ramp').style.background = `linear-gradient(to right, transparent, ${HEAT_RAMP.map(cssVar).join(', ')})`;
+}
 
-  const svg = svgEl('svg', { width, height, viewBox: `0 0 ${width} ${height}`, role: 'img' });
-  svg.setAttribute('aria-label', 'Spatial distribution of observed birds');
+function showSpread() {
+  $('#heat-spread').value = String(heatSpread);
+  $('#heat-spread-value').textContent = `${heatSpread.toFixed(2)} × bird`;
+}
+showSpread();
 
-  counts.forEach((row, r) => {
-    row.forEach((count, c) => {
-      const intensity = count / max;
-      const fill = count === 0 ? cssVar('--surface-2') : ramp[Math.min(ramp.length - 1, Math.floor(intensity * ramp.length))];
-      const rect = svgEl('rect', {
-        x: c * cellW + plotX, y: r * cellH,
-        width: Math.max(1, cellW - 2), height: Math.max(1, cellH - 2),
-        fill, rx: 2,
-      });
-      const dominant = spatial.dominant_behaviour[`${r},${c}`];
-      rect.appendChild(svgEl('title')).textContent =
-        `${count} observation${count === 1 ? '' : 's'}` +
-        (dominant ? ` · mostly ${prettyLabel(dominant)}` : '');
-      svg.appendChild(rect);
+// Redraw at most once a frame while the slider is dragged; each spread is cached once drawn.
+let spreadFrame = 0;
+$('#heat-spread').addEventListener('input', (event) => {
+  heatSpread = Number(event.target.value);
+  showSpread();
+  if (spreadFrame) return;
+  spreadFrame = requestAnimationFrame(() => {
+    spreadFrame = 0;
+    drawPlayerOverlay();
+  });
+});
+
+$('#heat-behaviour').addEventListener('change', (event) => {
+  state.heat.selected = event.target.value;
+  updateLayerControls();
+  drawPlayerOverlay();
+});
+
+/**
+ * Smoothed bird-time over the frame, for all clips or one behaviour's. Cached per choice.
+ *
+ * Each clip is a spot centred on its box, spread over `heatSpread` of the box's size, so a bird near
+ * the camera covers more of the frame than one at the back. A spot's peak is its seconds
+ * whatever its size, so the colour reads as time a bird spent there.
+ */
+function heatDensity(result, behaviour) {
+  const key = `${behaviour}|${heatSpread}`;
+  const cached = state.heat.cache.get(key);
+  if (cached) return cached;
+  const spots = behaviour ? state.heat.effective : state.heat.presence;
+  const density = { ...activityDensity(spots, result.video.width, result.video.height, {
+    behaviour, spread: heatSpread, bin: HEAT_BIN,
+  }), image: null };
+  state.heat.cache.set(key, density);
+  return density;
+}
+
+function hexToRgb(hex) {
+  const value = parseInt(hex.replace('#', ''), 16);
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
+
+/** The density as an image: light to dark blue, and transparent where there is little. */
+function heatImage(density) {
+  const ramp = HEAT_RAMP.map(cssVar);
+  const key = ramp.join();
+  // Kept with the density, and made again only if the theme changed the ramp.
+  if (density.image?.key === key) return density.image.canvas;
+  const stops = ramp.map(hexToRgb);
+  const image = new ImageData(density.columns, density.rows);
+  density.bins.forEach((value, i) => {
+    const t = value / density.peak;
+    if (t < 0.01) return;
+    const position = t * (stops.length - 1);
+    const k = Math.min(stops.length - 2, Math.floor(position));
+    const f = position - k;
+    for (let channel = 0; channel < 3; channel += 1) {
+      image.data[4 * i + channel] = stops[k][channel] + f * (stops[k + 1][channel] - stops[k][channel]);
+    }
+    // Opacity rises from nothing, so the faint edge of the heat fades out instead of ending.
+    image.data[4 * i + 3] = Math.round(255 * Math.min(0.88, 0.95 * t ** 0.6));
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = density.columns;
+  canvas.height = density.rows;
+  canvas.getContext('2d').putImageData(image, 0, 0);
+  density.image = { key, canvas };
+  return canvas;
+}
+
+function drawHeatLayer(ctx, fit) {
+  const density = heatDensity(state.result, state.heat.selected || '');
+  if (!density.peak) return;
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.globalAlpha = HEAT_OPACITY;
+  ctx.drawImage(heatImage(density), fit.offsetX, fit.offsetY,
+    density.columns * HEAT_BIN * fit.scale, density.rows * HEAT_BIN * fit.scale);
+  ctx.restore();
+}
+
+/**
+ * Every track's route in CSS pixels, thinned to points at least a pixel and a half apart:
+ * a bird that sits still for minutes would otherwise leave thousands of points on one spot.
+ */
+function thinnedRoutes(sx, sy) {
+  const routes = [];
+  for (const [trackId, entry] of state.overlay?.tracks || []) {
+    const xy = [];
+    let lastX = -Infinity;
+    let lastY = -Infinity;
+    entry.rows.forEach((row, index) => {
+      const x = ((row[1] + row[3]) / 2) * sx;
+      const y = ((row[2] + row[4]) / 2) * sy;
+      if (Math.hypot(x - lastX, y - lastY) >= 1.5 || index === entry.rows.length - 1) {
+        xy.push(x, y);
+        lastX = x;
+        lastY = y;
+      }
     });
-  });
+    routes.push({ trackId, entry, xy, colour: trackColour(trackId) });
+  }
+  return routes;
+}
 
-  // Scale legend — mandatory for a sequential ramp. The swatch pitch is derived from
-  // the available width so the ramp shrinks with the column instead of running past it.
-  const legendY = plotH + 14;
-  const pitch = Math.min(26, (plotW - 4) / ramp.length);
-  ramp.forEach((colour, index) => {
-    svg.appendChild(svgEl('rect', {
-      x: plotX + index * pitch, y: legendY, width: Math.max(6, pitch - 2), height: 8,
-      fill: colour, rx: 2,
-    }));
-  });
-  const low = svgEl('text', { x: plotX, y: legendY + 24, fill: cssVar('--text-muted'), 'font-size': 11 });
-  low.textContent = 'fewer birds';
-  svg.appendChild(low);
-  // Anchored to the right edge: left-anchoring it past the ramp pushes it off a narrow
-  // chart, where the ramp already occupies most of the width.
-  const high = svgEl('text', {
-    x: plotX + plotW, y: legendY + 24, 'text-anchor': 'end',
-    fill: cssVar('--text-muted'), 'font-size': 11,
-  });
-  high.textContent = `more (max ${max})`;
-  svg.appendChild(high);
+function traceRoute(ctx, xy) {
+  ctx.beginPath();
+  ctx.moveTo(xy[0], xy[1]);
+  for (let i = 2; i < xy.length; i += 2) ctx.lineTo(xy[i], xy[i + 1]);
+  if (xy.length === 2) ctx.lineTo(xy[0] + 0.01, xy[1]);
+}
 
-  container.innerHTML = '';
-  container.appendChild(svg);
+/** Distance from (px, py) to the segment (ax, ay)-(bx, by). */
+function segmentDistance(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const length = dx * dx + dy * dy;
+  const k = length ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / length)) : 0;
+  return Math.hypot(px - (ax + k * dx), py - (ay + k * dy));
+}
+
+/**
+ * Every track's route over the displayed picture, drawn once per player size and kept:
+ * the result does not change during playback, so each frame only copies it. The routes are
+ * kept too, relative to the picture's corner, for the pointer to pick from.
+ */
+function videoRoutes(fit, ratio) {
+  const key = [fit.width, fit.height, fit.scale, fit.offsetX, fit.offsetY, ratio].join('|');
+  const cached = state.overlay.videoRoutes;
+  if (cached?.key === key) return cached;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(fit.width * ratio);
+  canvas.height = Math.round(fit.height * ratio);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.translate(fit.offsetX, fit.offsetY);
+  const routes = thinnedRoutes(fit.scale, fit.scale);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  // All the dark under-strokes first, so no route's backing covers another route.
+  ctx.globalAlpha = 0.4;
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 3;
+  for (const route of routes) {
+    traceRoute(ctx, route.xy);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 0.8;
+  ctx.lineWidth = 1.5;
+  for (const route of routes) {
+    traceRoute(ctx, route.xy);
+    ctx.strokeStyle = route.colour;
+    ctx.stroke();
+  }
+  state.overlay.videoRoutes = { key, canvas, routes };
+  return state.overlay.videoRoutes;
+}
+
+/** The route under the pointer, drawn thicker over the others. */
+function drawRouteHighlight(ctx, route, fit) {
+  ctx.save();
+  ctx.translate(fit.offsetX, fit.offsetY);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  traceRoute(ctx, route.xy);
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 6;
+  ctx.stroke();
+  ctx.strokeStyle = route.colour;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Points of one track's route, each with the behaviour window covering it, or null. Cached. */
+function trackRoute(result, trackId) {
+  const cache = state.overlay.routes || (state.overlay.routes = new Map());
+  if (cache.has(trackId)) return cache.get(trackId);
+  const entry = state.overlay.tracks.get(trackId);
+  if (!entry?.rows.length) return null;
+  // As on the video and in the time budget: the clip whose share of time holds the moment.
+  const points = entry.rows.map(([t, x1, y1, x2, y2]) => {
+    const window = behaviourAt(state.overlay.predictions, trackId, t);
+    const colour = window && !window.uncertain ? colourFor(window.label) : cssVar('--series-none');
+    return { t, x: (x1 + x2) / 2, y: (y1 + y2) / 2, window, colour };
+  });
+  const route = { entry, points };
+  cache.set(trackId, route);
+  return route;
+}
+
+function strokeRouteMarker(ctx, x, y, shape) {
+  ctx.beginPath();
+  if (shape === 'start') ctx.arc(x, y, 5, 0, 2 * Math.PI);
+  else ctx.rect(x - 4.5, y - 4.5, 9, 9);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(0,0,0,.75)';
+  ctx.stroke();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  if (shape === 'end') {
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+  }
+}
+
+/**
+ * The followed bird's whole route under its box, coloured by what it was doing (grey where
+ * uncertain or not classified): faint where it is still to go, solid where it has been, with
+ * a ring where the track starts and a square where it ends.
+ */
+function drawWholeRoute(ctx, trackId, t, fit) {
+  const route = trackRoute(state.result, trackId);
+  if (!route) return;
+  const { entry, points } = route;
+  const at = (p) => [fit.offsetX + p.x * fit.scale, fit.offsetY + p.y * fit.scale];
+  // The first `count` points, and then `end` if given, under-stroked and then one stroke
+  // per run of a colour, each leg taking the colour of the point it leaves.
+  const stroke = (count, end, width, alpha) => {
+    ctx.beginPath();
+    for (let i = 0; i < count; i += 1) {
+      const [x, y] = at(points[i]);
+      if (i) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    }
+    if (end) ctx.lineTo(end[0], end[1]);
+    ctx.globalAlpha = alpha * 0.6;
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = width + 2;
+    ctx.stroke();
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = width;
+    for (let i = 0; i < count - 1;) {
+      const { colour } = points[i];
+      ctx.beginPath();
+      ctx.moveTo(...at(points[i]));
+      let j = i;
+      while (j < count - 1 && points[j].colour === colour) {
+        j += 1;
+        ctx.lineTo(...at(points[j]));
+      }
+      ctx.strokeStyle = colour;
+      ctx.stroke();
+      i = j;
+    }
+    if (end && count) {
+      ctx.beginPath();
+      ctx.moveTo(...at(points[count - 1]));
+      ctx.lineTo(end[0], end[1]);
+      ctx.strokeStyle = points[count - 1].colour;
+      ctx.stroke();
+    }
+  };
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  stroke(points.length, null, 1.5, 0.5);
+  const done = lastAtOrBefore(entry.times, t) + 1;
+  if (done > 0) {
+    const box = boxAt(entry, t);
+    stroke(done, box && [fit.offsetX + ((box[0] + box[2]) / 2) * fit.scale,
+      fit.offsetY + ((box[1] + box[3]) / 2) * fit.scale], 2.5, 0.95);
+  }
+  ctx.globalAlpha = 1;
+  strokeRouteMarker(ctx, ...at(points[points.length - 1]), 'end');
+  strokeRouteMarker(ctx, ...at(points[0]), 'start');
+  ctx.restore();
+}
+
+// -- pointing at the layers --------------------------------------------------------
+//
+// The overlay lets the pointer through to the video, so the video's own controls keep
+// working; the player's pointer events are read against what the layers draw. Over the
+// followed bird's route, the tooltip says when it was there and a click jumps the video to
+// that visit; over another route, it names the bird and a click follows it; elsewhere, with
+// the heat map on, it gives the time spent near the pointer.
+
+/** What the layers have under the pointer, or null. */
+function pickLayer(event) {
+  const fit = state.overlay?.fit;
+  const player = $('#player');
+  if (!fit || !state.result) return null;
+  const rect = player.getBoundingClientRect();
+  const px = event.clientX - rect.left;
+  const py = event.clientY - rect.top;
+  if (py > fit.height - PLAYER_CONTROLS_HEIGHT) return null;
+  const pictureW = fit.width - 2 * fit.offsetX;
+  const pictureH = fit.height - 2 * fit.offsetY;
+  const x = px - fit.offsetX;
+  const y = py - fit.offsetY;
+  if (x < 0 || y < 0 || x > pictureW || y > pictureH) return null;
+
+  // Visits: a bird that stays put leaves many points on one spot, so the pointer picks runs
+  // of consecutive points within reach, and a click goes to the start of the nearest one.
+  if (state.focusTrack !== null && $('#tracks-switch').checked) {
+    const route = trackRoute(state.result, state.focusTrack);
+    if (route) {
+      const visits = [];
+      let nearest = null;
+      let nearestDistance = ROUTE_PICK_RADIUS;
+      route.points.forEach((p, index) => {
+        const distance = Math.hypot(p.x * fit.scale - x, p.y * fit.scale - y);
+        if (distance > ROUTE_PICK_RADIUS) return;
+        const visit = visits[visits.length - 1];
+        if (visit && visit.last === index - 1) {
+          visit.last = index;
+          visit.to = p.t;
+        } else {
+          visits.push({ last: index, from: p.t, to: p.t });
+        }
+        if (distance <= nearestDistance) {
+          nearestDistance = distance;
+          nearest = { point: p, visit: visits[visits.length - 1] };
+        }
+      });
+      if (nearest) return { kind: 'visit', trackId: state.focusTrack, ...nearest, visits };
+    }
+  }
+
+  if ($('#routes-switch').checked && state.overlay.videoRoutes) {
+    let best = null;
+    let nearest = ROUTES_PICK_RADIUS;
+    for (const route of state.overlay.videoRoutes.routes) {
+      if (route.trackId === state.focusTrack) continue;
+      const { xy } = route;
+      for (let i = 0; i < xy.length; i += 2) {
+        const j = Math.min(i + 2, xy.length - 2);
+        const distance = segmentDistance(x, y, xy[i], xy[i + 1], xy[j], xy[j + 1]);
+        if (distance < nearest) {
+          nearest = distance;
+          best = route;
+        }
+      }
+    }
+    if (best) return { kind: 'route', route: best };
+  }
+
+  if (heatShown()) {
+    const behaviour = state.heat.selected || '';
+    const density = heatDensity(state.result, behaviour);
+    if (!density.peak) return null;
+    const sx = x / fit.scale;
+    const sy = y / fit.scale;
+    let near = 0;
+    for (const point of density.points) {
+      if (Math.hypot(point.x - sx, point.y - sy) <= point.size) near += point.seconds;
+    }
+    const c = Math.min(density.columns - 1, Math.floor(sx / HEAT_BIN));
+    const r = Math.min(density.rows - 1, Math.floor(sy / HEAT_BIN));
+    return { kind: 'heat', behaviour, near, share: density.bins[r * density.columns + c] / density.peak };
+  }
+  return null;
+}
+
+function setRouteHover(route) {
+  if (!state.overlay || state.overlay.hover === route) return;
+  state.overlay.hover = route;
+  drawPlayerOverlay();
+}
+
+function wireLayerPointer() {
+  const player = $('#player');
+  const span = ({ from, to }) => {
+    const a = fmtTime(from);
+    const b = fmtTime(to);
+    return a === b ? a : `${a}–${b}`;
+  };
+  // What the tooltip last described, so a click does what it said: where a bird rested its
+  // visits overlap, and a click's whole-pixel position could otherwise pick another one.
+  let shown = null;
+  player.addEventListener('pointermove', (event) => {
+    const picked = pickLayer(event);
+    shown = picked && { picked, x: event.clientX, y: event.clientY };
+    setRouteHover(picked?.kind === 'route' ? picked.route : null);
+    player.classList.toggle('is-pickable', picked?.kind === 'visit' || picked?.kind === 'route');
+    if (!picked) {
+      hideTooltip();
+      return;
+    }
+    if (picked.kind === 'visit') {
+      const w = picked.point.window;
+      const doing = !w ? 'Not classified' : w.uncertain ? 'Uncertain' : prettyLabel(w.label);
+      const times = picked.visits.slice(0, 3).map(span).join(', ');
+      const more = picked.visits.length > 3 ? ` +${picked.visits.length - 3} more` : '';
+      showTooltip(event, `Bird #${picked.trackId}`, [
+        [picked.visits.length > 1 ? `Here ${picked.visits.length} times` : 'Here', times + more],
+        ['Doing', doing],
+        ['Click', `jump to ${fmtTime(picked.visit.from)}`],
+      ]);
+    } else if (picked.kind === 'route') {
+      const { entry, trackId } = picked.route;
+      const byClass = state.result.metrics?.per_bird?.[trackId]?.by_class || {};
+      const shares = Object.entries(byClass).sort((a, b) => b[1] - a[1]);
+      const rows = [['Tracked', `${fmtTime(entry.start)}–${fmtTime(entry.end)}`]];
+      if (shares.length) rows.push(['Mostly', `${prettyLabel(shares[0][0])} (${fmtPct(shares[0][1])})`]);
+      rows.push(['Click', 'follow this bird']);
+      showTooltip(event, `Bird #${trackId}`, rows);
+    } else {
+      showTooltip(event, picked.behaviour ? prettyLabel(picked.behaviour) : 'All tracked birds', [
+        ["Within a bird's width", fmtDuration(picked.near)],
+        ['Compared with the busiest spot', `${Math.round(picked.share * 100)}%`],
+      ]);
+    }
+  });
+  player.addEventListener('pointerleave', () => {
+    shown = null;
+    hideTooltip();
+    setRouteHover(null);
+    player.classList.remove('is-pickable');
+  });
+  // A click on a route is the layer's, not the video's: it does not also play or pause.
+  player.addEventListener('click', (event) => {
+    const near = shown && Math.hypot(shown.x - event.clientX, shown.y - event.clientY) <= 3;
+    const picked = near ? shown.picked : pickLayer(event);
+    shown = null;
+    if (picked?.kind !== 'visit' && picked?.kind !== 'route') return;
+    event.preventDefault();
+    hideTooltip();
+    if (picked.kind === 'visit') seekTo(picked.visit.from);
+    else setFocusTrack(picked.route.trackId);
+  });
 }
 
 /** Bout counts per behaviour — magnitude bars, coloured by group for continuity. */
@@ -1865,8 +3223,17 @@ function renderBouts(metrics) {
       d: roundedBarPath(labelWidth, y, barWidth, barHeight, 4),
       fill: colourFor(label),
     });
-    bar.appendChild(svgEl('title')).textContent =
-      `${values.n_bouts} bouts · mean ${values.mean_duration_s}s · ${values.total_s}s total`;
+    // Bouts cut off by a track's start or end have unknown length, so the mean shown is of
+    // complete bouts when the result has it (older results do not).
+    const complete = values.mean_complete_duration_s;
+    // null when every bout was cut off: no complete bout to average.
+    const mean = complete !== undefined ? complete : values.mean_duration_s;
+    const cut = values.n_censored ?? 0;
+    bar.appendChild(svgEl('title')).textContent = `${values.n_bouts} bouts`
+      + (cut ? ` (${cut} cut off at a track's start or end)` : '')
+      + ` · mean ${mean === null ? '—' : `${mean}s`}`
+      + (complete !== undefined ? ' of complete bouts' : '')
+      + ` · ${values.total_s}s total`;
     svg.appendChild(bar);
 
     const value = svgEl('text', {
@@ -1874,7 +3241,7 @@ function renderBouts(metrics) {
       fill: cssVar('--text-primary'), 'font-size': fontSize,
       'font-family': 'ui-monospace, monospace',
     });
-    value.textContent = `${values.n_bouts} × ${values.mean_duration_s}s`;
+    value.textContent = mean === null ? `${values.n_bouts} × —` : `${values.n_bouts} × ${mean}s`;
     svg.appendChild(value);
   });
 
@@ -1890,6 +3257,10 @@ function renderExports() {
     ['metrics', 'Metrics (JSON)'],
     ['result', 'Full result (JSON)'],
   ];
+  // Heat maps are written only when some bird was tracked.
+  if (state.result?.tracks?.length) {
+    artifacts.push(['heatmap', 'Heat map (PNG)'], ['heatmaps', 'Heat maps per behaviour (NumPy)']);
+  }
   $('#export-links').innerHTML = artifacts.map(([key, label]) =>
     `<a class="btn btn-small" href="/api/jobs/${state.jobId}/export/${key}" download>${label}</a>`,
   ).join('');
@@ -1963,6 +3334,25 @@ async function boot() {
   }
   deviceSelect.value = defaultDevice;
 
+  const trackerSelect = $('#opt-tracker');
+  const trackers = state.config.trackers
+    || [{ id: 'sort', description: "Khoroos's SORT tracker: Kalman filter and IoU matching" }];
+  trackerSelect.replaceChildren();
+  for (const choice of trackers) {
+    const option = new Option(choice.id, choice.id);
+    option.title = choice.description;
+    trackerSelect.add(option);
+  }
+  trackerSelect.value = state.config.default_tracker || 'sort';
+  const describeTracker = () => {
+    const choice = trackers.find((item) => item.id === trackerSelect.value);
+    if (choice) $('#tracker-hint').textContent = choice.description;
+  };
+  trackerSelect.addEventListener('change', describeTracker);
+  describeTracker();
+
+  renderDetectorOptions();
+  renderActionOptions();
   renderBehaviorOptions();
   for (const kind of TRACKLET_KINDS) {
     const input = $(`#opt-${kind}-tracklets-dir`);

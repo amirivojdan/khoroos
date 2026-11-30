@@ -55,6 +55,12 @@ def create_app(
 
     app.state.settings = settings
 
+    from khoroos.web.security import RequestGuard, allowed_hosts
+
+    app.add_middleware(
+        RequestGuard, hosts=allowed_hosts(settings), trusted_origins=settings.allowed_hosts
+    )
+
     from khoroos.web.routes import router
 
     app.include_router(router, prefix="/api")

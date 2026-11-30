@@ -85,7 +85,7 @@ def _to_prediction(
     confidence = float(probabilities[best])
     uncertain = confidence < min_confidence
 
-    # The middle frame represents the window in spatial summaries and exports.
+    # The middle frame represents the window in the heat map and exports.
     x1, y1, x2, y2 = (float(v) for v in tracklet.boxes[len(tracklet.boxes) // 2])
     return ActionPrediction(
         track_id=tracklet.track_id,

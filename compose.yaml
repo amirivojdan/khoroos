@@ -13,6 +13,9 @@ services:
       HF_HOME: /var/lib/khoroos/huggingface
       KHOROOS_CACHE_DIR: /var/lib/khoroos
       KHOROOS_DEVICE: cuda
+      # Inside the container the server listens on every interface, so name the hosts it
+      # answers to; add this machine's network name or address when publishing beyond it.
+      KHOROOS_ALLOWED_HOSTS: "${KHOROOS_ALLOWED_HOSTS:-localhost,127.0.0.1}"
       KHOROOS_PREFETCH_MODELS: "${KHOROOS_PREFETCH_MODELS:-auto}"
     volumes:
       - khoroos-data:/var/lib/khoroos

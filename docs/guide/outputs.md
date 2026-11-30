@@ -4,12 +4,26 @@ A command-line run and `AnalysisRunner.run()` write the same export bundle.
 
 | File | Contents | Typical use |
 | --- | --- | --- |
-| `result.json` | Full versioned result, including tracks and predictions | Archival and application integration |
-| `metrics.json` | Behavior time budgets, population summaries, and spatial statistics | Summary reporting |
+| `result.json` | Full versioned result: tracks, predictions with every class probability, and provenance | Archival and application integration |
+| `metrics.json` | Behavior time budgets, population summaries, bouts, and timelines | Summary reporting |
 | `predictions.csv` | One row per classified track window | Statistical analysis |
 | `time_budget.csv` | Flock-level row per behaviour | Ethogram and budget reporting |
-| `per_bird.csv` | Approximate per-track behaviour shares | Exploratory individual-level analysis |
+| `per_bird.csv` | Approximate per-track behaviour shares, uncertain share and dominant behaviour | Exploratory individual-level analysis |
+| `heatmap.png` | Where birds spent their time, over a grey frame of the video | Figures and visual review |
+| `heatmaps.npz` | The heat map's densities, for all bird-time and each behaviour | Zone analysis and custom figures |
 | `annotated.mp4` | Optional rendered boxes and labels | Sharing and visual review |
+
+The heat maps are written when at least one bird was tracked. `heatmaps.npz` is a NumPy
+archive: `all`, the time of every tracked bird whether or not it had a clip classified, and
+one array per behaviour, from the classified clips; each is `(rows, columns)` seconds of
+bird-time in blocks of `meta_bin_px` source pixels, made with spots spread over
+`meta_spread` of each bird's size. `heatmap.png` shows `all`. `numpy.load("heatmaps.npz")["feeding"]` gives feeding's; see
+[where birds spend their time](interpreting-results.md#where-birds-spend-their-time). In
+Python, `khoroos.statistics.heatmap.activity_density` computes one for any settings.
+
+When the annotated video cannot be made (for example, the encoder fails), a command-line run
+fails after writing the other files. In the web interface the analysis still completes,
+without the video, and the results page says what went wrong.
 
 ## Optional tracklet exports
 
@@ -54,13 +68,42 @@ The top-level object contains:
 - `model`: checkpoint provenance, classes, and reliability metadata
 - `tracks`: time-indexed bird boxes
 - `predictions`: labels, confidence, alternatives, and boxes for each window
-- `metrics`: aggregated budgets, population statistics, bouts, and spatial summaries
-- `warnings`: limitations detected during the run
+- `metrics`: aggregated budgets, population statistics, bouts, and timelines
+- `warnings`: problems detected during the run that may affect the results, such as most
+  candidate clips being rejected or no detections inside the region of interest
+- `summary`: routine figures about the run: detections inside and outside the region of
+  interest, accepted and rejected clips by reason, tracks and how many had a clip
+  classified (`tracks_classified`; `tracks_without_clips` counts the others by the reason
+  most of their clips failed), tracks lost (`lost_tracks`; nearly every
+  flock video loses some, as birds leave the view or are hidden), and the tracker's memory in
+  frames (`track_max_age_frames`)
 - `frame_counts`: time-indexed bird counts
 - `runtime_s`: total analysis runtime
 
 Coordinates are expressed as `(x1, y1, x2, y2)` pixels in the source-video coordinate system.
-Times are expressed in seconds.
+Times are expressed in seconds, computed as frame index divided by the video's frame rate.
+Khoroos assumes a constant frame rate: in a variable-frame-rate recording (common from phones
+and some recorders) times, windows and the overlay drift from the footage. Convert such a
+video first, for example `ffmpeg -i in.mp4 -fps_mode cfr -r 25 out.mp4`.
+
+`result.json` is the archival form: each prediction keeps every class's probability
+(`probabilities`) besides the leading three (`top_k`), so classes can be regrouped or
+probabilities analysed later. The web interface's own copy keeps only the leading three.
+`provenance` records the Python and package versions, the devices, and each model's
+checkpoint and format, with the SHA-256 of the weight file for a local checkpoint; a
+published model is identified by repository and revision in `model`.
+
+In `metrics`, shares come in two kinds, named for what they divide by. In `time_budget`,
+`share` is of all observed bird-time, uncertain time included, and `share_of_confident` of
+confidently labelled time only. Behaviour groups (`behaviour_groups`) give only
+`share_of_confident`, since uncertain time belongs to no group. Per-bird `by_class` shares are
+of the track's observed time, with `uncertain_share` alongside; `dominant` is the behaviour
+with the most confidently labelled time, or empty when all of it was uncertain.
+
+Each behaviour in `bouts` has `n_bouts`, `mean_duration_s` and `total_s` over every bout,
+`n_censored`, the bouts cut off at the start or end of their track, and
+`mean_complete_duration_s`, the mean of the others (null when there are none); see
+[counts and bouts](interpreting-results.md#counts-and-bouts).
 
 ## Uncertain predictions
 

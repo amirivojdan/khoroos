@@ -30,6 +30,9 @@ class Detector(ABC):
     normalized only at the pipeline and annotation boundaries.
     """
 
+    #: Score threshold used when an analysis does not set ``detection_confidence``.
+    default_confidence: float = 0.30
+
     @abstractmethod
     def detect(
         self,
@@ -99,6 +102,10 @@ class Tracker(ABC):
     """
 
     lost_track_count: int = 0
+    #: Lowest detection score this tracker wants, or None for only the detections that
+    #: reach the analysis confidence threshold. When set, the analyzer runs the detector at
+    #: this floor and passes every box; bird counts still use the confident ones.
+    detection_floor: float | None = None
 
     @abstractmethod
     def update(
@@ -142,6 +149,11 @@ class VideoReader(ABC):
     @abstractmethod
     def close(self) -> None:
         raise NotImplementedError
+
+
+def default_confidence(detector: object) -> float:
+    """The detector's own score threshold; 0.30 for detectors that do not declare one."""
+    return float(getattr(detector, "default_confidence", 0.30))
 
 
 def component_name(component: object) -> str:

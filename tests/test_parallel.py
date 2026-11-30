@@ -250,7 +250,7 @@ def test_one_device_builds_a_plain_model_and_several_build_replicas(monkeypatch)
             self.device = settings.device
             built.append(settings.device)
 
-    monkeypatch.setattr("khoroos.models.detector.ChickenDetector", FakeModel, raising=False)
+    monkeypatch.setattr("khoroos.models.detector.load_detector", FakeModel)
     monkeypatch.setattr("khoroos.models.action.ActionRecognizer", FakeModel, raising=False)
 
     single = build_detector(Settings(device="cpu"), devices=["cpu"])

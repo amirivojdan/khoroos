@@ -156,7 +156,7 @@ def test_result_is_json_serialisable(stub_analyzer, synthetic_video):
         synthetic_video, params=params_for_preset("balanced", detection_stride=1)
     )
     payload = json.loads(json.dumps(result.to_dict()))
-    assert payload["schema_version"] == "2.0"
+    assert payload["schema_version"] == "3.0"
     assert {"video", "params", "model", "predictions", "metrics", "tracks"} <= set(payload)
 
 
@@ -222,7 +222,13 @@ def _render_recording_rectangles(monkeypatch, stub_analyzer, video, output, min_
     # tracks are confirmed — a shorter render would draw nothing either way.
     limit = min(p.end_seconds for p in result.predictions) + 0.5
     writer_module.render_overlay(video, result, output, max_seconds=limit)
-    return [rect for rect in drawn if rect != HEADER_RECT]
+    # Every tracked bird gets a small square marker at its centre, classified or not; only
+    # the behaviour boxes and their labels count as marking a behaviour.
+    def marker(rect):
+        x1, y1, x2, y2 = rect
+        return abs((x2 - x1) - (y2 - y1)) < 1e-6 and x2 - x1 <= 12
+
+    return [rect for rect in drawn if rect != HEADER_RECT and not marker(rect)]
 
 
 def test_overlay_draws_confident_actions(stub_analyzer, synthetic_video, tmp_path, monkeypatch):
@@ -238,6 +244,18 @@ def test_overlay_omits_uncertain_actions(stub_analyzer, synthetic_video, tmp_pat
         monkeypatch, stub_analyzer, synthetic_video, tmp_path / "uncertain.mp4", 0.99
     )
     assert marks == [], f"uncertain windows were marked on the video: {marks[:3]}"
+
+
+def test_overlay_marks_every_tracked_bird(stub_analyzer, synthetic_video, tmp_path, monkeypatch):
+    import khoroos.video.writer as writer_module
+
+    centres = []
+    monkeypatch.setattr(
+        writer_module, "track_colour", lambda track_id: centres.append(track_id) or "#00c2e8"
+    )
+    result = stub_analyzer.analyze(synthetic_video, params=params_for_preset("fast"))
+    writer_module.render_overlay(synthetic_video, result, tmp_path / "markers.mp4", max_seconds=2)
+    assert set(centres) == {t.track_id for t in result.tracks if t.start_seconds < 2}
 
 
 def test_overlay_video_is_playable(stub_analyzer, synthetic_video, tmp_path):
@@ -274,7 +292,9 @@ def test_roi_keeps_only_the_birds_centred_inside(make_stub_analyzer, synthetic_v
     assert len(whole.tracks) == 2
     assert len(left.tracks) == 1, "only the bird centred in the left of the frame survives"
     assert left.metrics["population"]["mean"] < whole.metrics["population"]["mean"]
-    assert any("Region of interest kept" in warning for warning in left.warnings)
+    assert left.summary["detections_in_region"] > 0
+    assert left.summary["detections_outside_region"] > 0
+    assert not left.warnings
 
 
 def test_a_roi_holding_no_birds_says_so_rather_than_failing(stub_analyzer, synthetic_video):
@@ -294,8 +314,11 @@ def test_the_roi_is_recorded_with_the_result(stub_analyzer, synthetic_video):
         synthetic_video,
         params=params_for_preset("fast", roi=[0.1, 0.25, 0.8, 0.9]),
     )
-    assert result.params["roi"] == (0.1, 0.25, 0.8, 0.9)
-    assert json.loads(json.dumps(result.to_dict()))["params"]["roi"] == [0.1, 0.25, 0.8, 0.9]
+    # A rectangle is kept as its corners, the form every region takes.
+    assert result.params["roi"] == ((0.1, 0.25), (0.8, 0.25), (0.8, 0.9), (0.1, 0.9))
+    assert json.loads(json.dumps(result.to_dict()))["params"]["roi"] == [
+        [0.1, 0.25], [0.8, 0.25], [0.8, 0.9], [0.1, 0.9],
+    ]
 
 
 def test_membership_is_decided_by_the_box_centre():
@@ -305,7 +328,7 @@ def test_membership_is_decided_by_the_box_centre():
     from khoroos.pipeline.analyze import inside_roi, roi_pixels
 
     bounds = roi_pixels((0.25, 0.25, 0.75, 0.75), 640, 480)
-    assert bounds == (160.0, 120.0, 480.0, 360.0)
+    assert bounds.tolist() == [[160, 120], [480, 120], [480, 360], [160, 360]]
 
     boxes = np.array(
         [
@@ -319,3 +342,110 @@ def test_membership_is_decided_by_the_box_centre():
     )
     assert inside_roi(boxes, bounds).tolist() == [True, False, False, True, True]
     assert inside_roi(np.zeros((0, 4), dtype=np.float32), bounds).shape == (0,)
+    # Pixel bounds, as callers of the rectangle-only version passed them, still work.
+    assert inside_roi(boxes, (160.0, 120.0, 480.0, 360.0)).tolist() == [
+        True, False, False, True, True,
+    ]
+
+
+def test_a_polygon_region_keeps_the_centres_inside_its_outline():
+    import numpy as np
+
+    from khoroos.pipeline.analyze import inside_roi, roi_pixels
+
+    # A triangle with its right angle at the top left of a 100 x 100 frame.
+    triangle = roi_pixels("0,0;1,0;0,1", 100, 100)
+    boxes = np.array(
+        [
+            [10, 10, 20, 20],  # centre (15, 15): inside
+            [70, 70, 90, 90],  # centre (80, 80): beyond the diagonal
+            [40, 40, 60, 60],  # centre (50, 50): on the diagonal
+            [80, 0, 100, 10],  # centre (90, 5): inside the corner
+        ],
+        dtype=np.float32,
+    )
+    assert inside_roi(boxes, triangle).tolist() == [True, False, True, True]
+
+
+def test_a_polygon_region_is_recorded_for_the_heat_map(make_stub_analyzer, synthetic_video):
+    analyzer = make_stub_analyzer()
+    # The stub's birds sit at x 60-510, y 150-300 of a 640 x 480 frame; a triangle over the left.
+    result = analyzer.analyze(
+        synthetic_video,
+        params=params_for_preset("balanced", detection_stride=1, roi="0,0;0.6,0;0,1"),
+    )
+    # The web heat map outlines the region from the saved parameters.
+    assert [list(point) for point in result.params["roi"]] == [[0.0, 0.0], [0.6, 0.0], [0.0, 1.0]]
+    assert "spatial" not in result.metrics
+    assert {track.track_id for track in result.tracks}, "the left bird is inside"
+
+
+def test_the_trackers_memory_is_the_same_time_at_any_frame_rate():
+    from khoroos.pipeline.analyze import resolve_track_max_age
+
+    params = params_for_preset("balanced")
+    assert params.track_max_age is None
+    assert resolve_track_max_age(params, 25.0).track_max_age == 15
+    assert resolve_track_max_age(params, 100.0).track_max_age == 60
+    # Frames given directly win over seconds.
+    frames = params_for_preset("balanced", track_max_age=9)
+    assert resolve_track_max_age(frames, 100.0).track_max_age == 9
+
+
+def test_results_record_the_trackers_frames_and_routine_figures(stub_analyzer, synthetic_video):
+    result = stub_analyzer.analyze(
+        synthetic_video, params=params_for_preset("fast", max_duration_seconds=3)
+    )
+    assert result.params["track_max_age"] >= 1
+    assert result.summary["track_max_age_frames"] == result.params["track_max_age"]
+    assert "lost_tracks" in result.summary
+    assert not any("were lost" in warning for warning in result.warnings)
+    assert result.to_dict()["schema_version"] == "3.0"
+
+
+def test_the_saved_result_keeps_every_probability_and_its_provenance(stub_analyzer, synthetic_video, tmp_path):
+    result = stub_analyzer.analyze(
+        synthetic_video, params=params_for_preset("fast", max_duration_seconds=3)
+    )
+    payload = json.loads(result.save_json(tmp_path / "result.json").read_text())
+    prediction = payload["predictions"][0]
+    assert len(prediction["probabilities"]) == len(result.predictions[0].probabilities)
+    assert "probabilities" not in result.to_dict()["predictions"][0], "the web form stays compact"
+    provenance = payload["provenance"]
+    assert provenance["packages"]["khoroos"] and provenance["devices"]
+
+
+def test_a_local_checkpoint_is_identified_by_its_weights(tmp_path):
+    import hashlib
+
+    from khoroos.pipeline.provenance import _weights
+
+    folder = tmp_path / "my-detector"
+    folder.mkdir()
+    (folder / "model.safetensors").write_bytes(b"weights")
+
+    class Local:
+        checkpoint = folder
+        format = "fp32"
+
+    entry = _weights(Local(), {"fp32": "model.safetensors"})
+    assert entry["sha256"] == hashlib.sha256(b"weights").hexdigest()
+
+
+def test_a_run_says_when_most_birds_were_never_classified(stub_analyzer, synthetic_video):
+    from khoroos.pipeline.analyze import _unclassified_warning
+
+    # Larger than the synthetic birds, so no clip passes the size limit.
+    small = stub_analyzer.analyze(
+        synthetic_video,
+        params=params_for_preset("fast", max_duration_seconds=3, min_crop_size=1000),
+    )
+    assert small.summary["tracks_classified"] == 0
+    assert sum(small.summary["tracks_without_clips"].values()) >= 1
+
+    message = _unclassified_warning(
+        15, 98, {"geometry": 70, "unstable": 13}, params_for_preset("balanced")
+    )
+    assert message.startswith("Only 15 of the 98 birds tracked long enough for a clip had one")
+    assert "70 were outside the crop size limits, usually smaller than min_crop_size (100 px)" in message
+    assert "13 moved too unsteadily" in message
