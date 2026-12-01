@@ -62,6 +62,7 @@ jobs:
               required = {
                   "khoroos/py.typed",
                   "khoroos/web/static/index.html",
+                  "khoroos/web/static/analysis.js",
                   "khoroos/web/static/app.js",
                   "khoroos/web/static/styles.css",
                   "khoroos/web/static/khoroos.png",

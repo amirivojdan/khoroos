@@ -7,11 +7,52 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from khoroos.pipeline.types import AnalysisResult
+
+#: Every file a run writes into its output folder, by export name. Once a run has written its
+#: own, it removes those of them an earlier run left, so a reused folder never mixes runs.
+BUNDLE_FILES = {
+    "result": "result.json",
+    "metrics": "metrics.json",
+    "predictions": "predictions.csv",
+    "time_budget": "time_budget.csv",
+    "per_bird": "per_bird.csv",
+    "heatmap": "heatmap.png",
+    "heatmaps": "heatmaps.npz",
+    "overlay": "annotated.mp4",
+}
+
+
+def bundle_collision(video_path: str | Path, output_dir: str | Path) -> str | None:
+    """The :data:`BUNDLE_FILES` name ``video_path`` is in ``output_dir``, or None.
+
+    Compared after resolving links, so no alias of the video can be overwritten or removed
+    as an earlier run's output.
+    """
+    video = Path(video_path).resolve()
+    for name in BUNDLE_FILES.values():
+        if (Path(output_dir) / name).resolve() == video:
+            return name
+    return None
+
+
+def remove_stale_bundle(
+    output_dir: str | Path, written: Iterable[str | Path], keep: Iterable[str | Path] = ()
+) -> None:
+    """Remove the :data:`BUNDLE_FILES` in ``output_dir`` this run did not write.
+
+    ``written`` are this run's files; ``keep`` are files never to remove, such as the input
+    video. Anything not named in :data:`BUNDLE_FILES` is left alone.
+    """
+    spared = {Path(path).resolve() for path in [*written, *keep]}
+    for name in BUNDLE_FILES.values():
+        path = Path(output_dir) / name
+        if path.resolve() not in spared:
+            path.unlink(missing_ok=True)
 
 
 def predictions_to_csv(result: AnalysisResult, path: str | Path) -> Path:
@@ -148,11 +189,5 @@ def export_all(result: AnalysisResult, output_dir: str | Path) -> dict[str, Path
         (scratch / "metrics.json").write_text(
             json.dumps(result.metrics, indent=2), encoding="utf-8"
         )
-    names = {
-        "result": "result.json",
-        "predictions": "predictions.csv",
-        "time_budget": "time_budget.csv",
-        "per_bird": "per_bird.csv",
-        "metrics": "metrics.json",
-    }
-    return {key: output_dir / name for key, name in names.items()}
+    keys = ("result", "predictions", "time_budget", "per_bird", "metrics")
+    return {key: output_dir / BUNDLE_FILES[key] for key in keys}

@@ -22,6 +22,12 @@ from types import TracebackType
 from khoroos.config import AnalysisParams, Settings, get_settings
 from khoroos.pipeline.analyze import CancelledError, VideoAnalyzer
 from khoroos.pipeline.types import AnalysisResult, ProgressEvent
+from khoroos.statistics.export import (
+    BUNDLE_FILES,
+    bundle_collision,
+    published,
+    remove_stale_bundle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +73,12 @@ class RunArtifacts:
         if self.overlay is not None:
             paths["overlay"] = self.overlay
         return paths
+
+
+def _published_path(path: str | Path, scratch: Path, output_dir: Path) -> Path:
+    """Where a file an exporter wrote into ``scratch`` lies once published."""
+    path = Path(path)
+    return output_dir / path.relative_to(scratch) if path.is_relative_to(scratch) else path
 
 
 class AnalysisRunner:
@@ -131,6 +143,12 @@ class AnalysisRunner:
         """
         output_dir = Path(output_dir)
         video_path = Path(video_path)
+        collision = bundle_collision(video_path, output_dir)
+        if collision is not None:
+            raise ValueError(
+                f"{video_path} is where this run would write {collision}. "
+                "Choose another output folder, or rename the video."
+            )
 
         def emit(stage: str, message: str) -> None:
             if on_progress is not None:
@@ -153,6 +171,14 @@ class AnalysisRunner:
             artifacts.overlay = self._overlay(
                 video_path, result, output_dir, require_exports, artifacts, should_cancel, emit
             )
+        if artifacts.export_error is None:
+            # An earlier run's files this run did not replace, such as its heat map when this
+            # run tracked no bird. Removed only once this run's are written, so a run that
+            # fails first leaves the folder with the earlier results, not with none.
+            written = list(artifacts.exports.values())
+            if artifacts.overlay is not None:
+                written.append(artifacts.overlay)
+            remove_stale_bundle(output_dir, written, keep=[video_path])
         return artifacts
 
     def _overlay(
@@ -183,7 +209,7 @@ class AnalysisRunner:
             return render(
                 video_path,
                 result,
-                output_dir / "annotated.mp4",
+                output_dir / BUNDLE_FILES["overlay"],
                 max_seconds=result.video.duration_seconds,
             )
         except CancelledError:
@@ -210,6 +236,11 @@ class AnalysisRunner:
         except Exception:  # the map is still useful over a plain background
             logger.warning("Could not read a still of %s for the heat map", video_path)
             return None
+
+    def fetch_models(self) -> None:
+        """Download any model this runner will load and does not have yet; see
+        :meth:`VideoAnalyzer.fetch_models`."""
+        self.analyzer.fetch_models()
 
     def close(self) -> None:
         """Release the loaded models. The runner reloads them on its next run."""
@@ -240,15 +271,20 @@ class AnalysisRunner:
             from khoroos.statistics.export import export_all as export
 
         try:
-            paths = export(result, output_dir)
-            if heatmaps:
-                from khoroos.statistics.heatmap import export_heatmaps
+            # Every file is written to a scratch folder first and moved in only once all are,
+            # so a failure part-way (say, in the heat maps) leaves the earlier run's files
+            # whole rather than the new results beside the old heat map.
+            with published(output_dir) as scratch:
+                staged = export(result, scratch)
+                if heatmaps:
+                    from khoroos.statistics.heatmap import export_heatmaps
 
-                paths.update(export_heatmaps(result, output_dir, self._still(video_path, result)))
-            return paths
-        except OSError as exc:
+                    still = self._still(video_path, result)
+                    staged.update(export_heatmaps(result, scratch, still))
+            return {key: _published_path(path, scratch, output_dir) for key, path in staged.items()}
+        except Exception as exc:
             if require_exports:
                 raise
-            logger.warning("Could not write exports to %s: %s", output_dir, exc)
-            artifacts.export_error = str(exc)
+            logger.exception("Could not write exports to %s", output_dir)
+            artifacts.export_error = str(exc) or type(exc).__name__
             return {}

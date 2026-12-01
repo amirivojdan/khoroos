@@ -58,6 +58,12 @@ For a custom local model, explicitly set `KHOROOS_DETECTOR_PATH` or `KHOROOS_ACT
 or pass `checkpoint=` to the model constructor. Explicit paths take precedence over the Hub.
 Unset these variables to return to the default repositories.
 
+A checkpoint, local or cached, counts as complete only with every file its weights are read
+from: `config.json`, the action model's processor settings (`video_preprocessor_config.json`
+or `preprocessor_config.json`), the chosen format's weight file, every shard a
+`*.index.json` names, and every external-data file an ONNX model refers to. An incomplete
+local checkpoint is refused with the files it lacks; an incomplete download fetches them.
+
 ## Detectors and formats
 
 Khoroos finds birds with one of eight detectors fine-tuned on ChickenDet: three YOLOX and

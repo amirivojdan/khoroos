@@ -128,3 +128,28 @@ def stub_runner(stub_analyzer):
     from khoroos.pipeline.runner import AnalysisRunner
 
     return AnalysisRunner(analyzer=stub_analyzer)
+
+
+@pytest.fixture
+def onnx_model():
+    """Writes a small ONNX model keeping its one weight in a file of the given name."""
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+    from onnx.external_data_helper import convert_model_to_external_data
+
+    def write(path, location):
+        weight = numpy_helper.from_array(np.arange(16, dtype=np.float32).reshape(4, 4), "w")
+        graph = helper.make_graph(
+            [helper.make_node("Add", ["x", "w"], ["y"])],
+            "g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4, 4])],
+            [weight],
+        )
+        model = helper.make_model(graph)
+        convert_model_to_external_data(model, location=location, size_threshold=0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        onnx.save(model, path)
+        return path
+
+    return write

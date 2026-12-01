@@ -27,6 +27,8 @@ jobs:
       KHOROOS_CACHE_DIR: /tmp/khoroos-ci
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
+      # The web viewer's arithmetic is checked against Python under Node; never skip it.
+      KHOROOS_REQUIRE_NODE: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +36,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.9.11"

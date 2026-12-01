@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from khoroos.config import ACTION_FORMAT_FILES, DETECTOR_FORMAT_FILES, Settings
+from khoroos.models.files import weight_files
+
+FORMAT_FILES = {"action": ACTION_FORMAT_FILES, "detector": DETECTOR_FORMAT_FILES}
 
 #: Packages whose versions can change results.
 PACKAGES = (
@@ -60,8 +63,15 @@ def file_sha256(path: Path) -> str:
     return _sha256(str(path), stat.st_size, stat.st_mtime)
 
 
-def _weights(component: object, files: dict[str, str]) -> dict[str, Any] | None:
-    """Checkpoint folder, format and, for a local checkpoint, its weight file's digest."""
+def _weights(component: object, kind: str) -> dict[str, Any] | None:
+    """Checkpoint folder, format and, for a local checkpoint, its weight files' digests.
+
+    ``sha256`` is the weight file's digest. A checkpoint whose weights span several files
+    (shards, ONNX external data, as :func:`~khoroos.models.files.weight_files` finds them)
+    lists each one's under ``files``, by path in the folder.
+    """
+    from khoroos.models.registry import format_file
+
     inner = getattr(getattr(component, "pool", None), "primary", component)
     checkpoint = getattr(inner, "checkpoint", None)
     if checkpoint is None:
@@ -71,10 +81,15 @@ def _weights(component: object, files: dict[str, str]) -> dict[str, Any] | None:
     if fmt is not None:
         entry["format"] = fmt
     # A Hub snapshot is already identified by its revision; a local folder is not.
-    if "snapshots" not in Path(checkpoint).parts and fmt in files:
-        weight = Path(checkpoint) / files[fmt]
-        if weight.is_file():
-            entry["sha256"] = file_sha256(weight)
+    if "snapshots" not in Path(checkpoint).parts and fmt in FORMAT_FILES[kind]:
+        folder = Path(checkpoint)
+        weights = weight_files(folder, format_file(kind, fmt)).present
+        if len(weights) == 1:
+            entry["sha256"] = file_sha256(weights[0])
+        elif weights:
+            entry["files"] = {
+                path.relative_to(folder).as_posix(): file_sha256(path) for path in weights
+            }
     return entry
 
 
@@ -92,10 +107,10 @@ def run_provenance(
         "packages": package_versions(),
         "devices": devices,
     }
-    detector_weights = _weights(detector, DETECTOR_FORMAT_FILES)
+    detector_weights = _weights(detector, "detector")
     if detector_weights:
         record["detector_weights"] = detector_weights
-    action_weights = _weights(recognizer, ACTION_FORMAT_FILES) if recognizer else None
+    action_weights = _weights(recognizer, "action") if recognizer else None
     if action_weights:
         record["action_weights"] = action_weights
     return record

@@ -22,13 +22,19 @@ logger = logging.getLogger(__name__)
 def effective_intervals(
     predictions: list[ActionPrediction],
 ) -> list[tuple[ActionPrediction, float, float]]:
-    """Assign overlapping windows non-overlapping temporal support.
+    """Share each track's observed time among its windows, each moment counted once.
 
     Action windows deliberately overlap so short behaviours are less likely to fall on a
     boundary. Summing every window's full duration would therefore double-count bird-time
-    (or quadruple it in the thorough preset). For each track, adjacent windows split their
-    overlap halfway between their centres. Gaps remain gaps and are never invented as
-    observation time.
+    (or quadruple it in the thorough preset). Each moment a window covers instead goes to
+    the window covering it whose centre is nearest. Windows of one length, as the pipeline
+    makes, split each overlap halfway between their centres; windows of different lengths
+    split only where they overlap, and a window inside a longer one takes its own time from
+    it. Time no window covers stays uncounted.
+
+    Returns ``(prediction, start, end)`` spans in time order per track. A window gets one
+    span, or none if others took all its time, except one with a shorter window inside it:
+    that gets a span on either side.
     """
     by_track: dict[int, list[ActionPrediction]] = defaultdict(list)
     for prediction in predictions:
@@ -37,21 +43,50 @@ def effective_intervals(
 
     effective: list[tuple[ActionPrediction, float, float]] = []
     for track_predictions in by_track.values():
-        ordered = sorted(
-            track_predictions,
-            key=lambda p: (0.5 * (p.start_seconds + p.end_seconds), p.start_seconds),
-        )
-        centres = [0.5 * (p.start_seconds + p.end_seconds) for p in ordered]
-        for index, prediction in enumerate(ordered):
-            start = prediction.start_seconds
-            end = prediction.end_seconds
-            if index > 0:
-                start = max(start, 0.5 * (centres[index - 1] + centres[index]))
-            if index + 1 < len(ordered):
-                end = min(end, 0.5 * (centres[index] + centres[index + 1]))
-            if end > start:
-                effective.append((prediction, start, end))
+        effective.extend(_track_spans(track_predictions))
     return effective
+
+
+def _track_spans(
+    predictions: list[ActionPrediction],
+) -> list[tuple[ActionPrediction, float, float]]:
+    """One track's spans; see :func:`effective_intervals`."""
+    ordered = sorted(
+        predictions, key=lambda p: (0.5 * (p.start_seconds + p.end_seconds), p.start_seconds)
+    )
+    centres = [0.5 * (p.start_seconds + p.end_seconds) for p in ordered]
+    points = sorted({t for p in ordered for t in (p.start_seconds, p.end_seconds)})
+    by_start = sorted(range(len(ordered)), key=lambda i: ordered[i].start_seconds)
+    following = 0
+    active: list[int] = []
+    spans: list[list] = []  # [index, start, end]
+    for a, b in zip(points, points[1:], strict=False):
+        # The windows covering [a, b) are the same throughout it.
+        while following < len(by_start) and ordered[by_start[following]].start_seconds <= a:
+            active.append(by_start[following])
+            following += 1
+        active = [i for i in active if ordered[i].end_seconds >= b]
+        covering = sorted(active)
+        if not covering:
+            continue
+        # Which centre is nearest changes only halfway between two of them.
+        cuts = sorted(
+            {
+                0.5 * (centres[i] + centres[j])
+                for i in covering
+                for j in covering
+                if i < j and a < 0.5 * (centres[i] + centres[j]) < b
+            }
+        )
+        for lo, hi in zip([a, *cuts], [*cuts, b], strict=True):
+            middle = 0.5 * (lo + hi)
+            # The nearest centre; on a tie the earlier window, by centre then start.
+            owner = min(covering, key=lambda i: (abs(centres[i] - middle), i))
+            if spans and spans[-1][0] == owner and spans[-1][2] == lo:
+                spans[-1][2] = hi
+            else:
+                spans.append([owner, lo, hi])
+    return [(ordered[i], start, end) for i, start, end in spans]
 
 
 #: The former private name, kept for callers that used it.
@@ -98,14 +133,15 @@ def time_budget(predictions: list[ActionPrediction]) -> dict[str, Any]:
     so the budget always states how much of the footage the model declined to label.
     """
     seconds: dict[str, float] = defaultdict(float)
-    counts: dict[str, int] = defaultdict(int)
+    windows: dict[str, set[int]] = defaultdict(set)
     total = 0.0
 
     for p, start, end in effective_intervals(predictions):
         duration = end - start
         label = UNCERTAIN_LABEL if p.is_uncertain else p.label
         seconds[label] += duration
-        counts[label] += 1
+        # A window with a shorter one inside it has two spans; count it once.
+        windows[label].add(id(p))
         total += duration
 
     confident_total = total - seconds.get(UNCERTAIN_LABEL, 0.0)
@@ -125,7 +161,7 @@ def time_budget(predictions: list[ActionPrediction]) -> dict[str, Any]:
                     if confident_total and label != UNCERTAIN_LABEL
                     else 0.0
                 ),
-                "n_windows": counts[label],
+                "n_windows": len(windows[label]),
             }
             for label, secs in sorted(seconds.items(), key=lambda kv: -kv[1])
         },
@@ -249,25 +285,27 @@ def _track_bouts(
 ) -> list[tuple[str, float, bool]]:
     """One track's bouts as ``(label, seconds, censored)``; see :func:`bout_stats`."""
     intervals = sorted(intervals, key=lambda item: item[1])
-    # The track's observed span, uncertain windows included.
-    first = intervals[0][1]
-    last = max(end for _, _, end in intervals)
     found: list[tuple[str, float, bool]] = []
-    current: list | None = None  # [label, start, end]
+    current: list | None = None  # [label, start, end, start_seen]
+    seen_until: float | None = None  # end of the time covered so far
+    after_confident = False  # whether the clip before was a confident label
     for p, start, end in intervals:
-        same = current is not None and not p.is_uncertain and p.label == current[0]
-        if same and start <= current[2] + 1e-6:
+        # Touching the time before, so nothing went unseen in between.
+        adjacent = seen_until is not None and start <= seen_until + 1e-6
+        if current is not None and adjacent and not p.is_uncertain and p.label == current[0]:
             current[2] = max(current[2], end)
-            continue
-        if current is not None:
-            found.append(tuple(current))
-        current = None if p.is_uncertain else [p.label, start, end]
+        else:
+            if current is not None:
+                # Its end was seen only if another behaviour followed at once.
+                end_seen = adjacent and not p.is_uncertain
+                found.append((current[0], current[2] - current[1], not (current[3] and end_seen)))
+            start_seen = adjacent and after_confident
+            current = None if p.is_uncertain else [p.label, start, end, start_seen]
+        seen_until = max(end, seen_until) if adjacent else end
+        after_confident = not p.is_uncertain
     if current is not None:
-        found.append(tuple(current))
-    return [
-        (label, bout_end - bout_start, bout_start <= first + 1e-6 or bout_end >= last - 1e-6)
-        for label, bout_start, bout_end in found
-    ]
+        found.append((current[0], current[2] - current[1], True))
+    return found
 
 
 def bout_stats(predictions: list[ActionPrediction]) -> dict[str, Any]:
@@ -277,13 +315,15 @@ def bout_stats(predictions: list[ActionPrediction]) -> dict[str, Any]:
     "10 short feeding visits" reads differently from "one long feeding period". An uncertain
     window or a gap in the track ends a bout.
 
-    A bout at the start or end of its track's observed time is *censored*: the bird may have
-    been doing it before the track began or after it ended (the recording's start or end, a
-    bird coming into view or leaving it, a track that broke), so its true length is unknown
-    and only a lower bound. Averaging such bouts with complete ones biases the mean
-    downwards, most on short recordings, so ``mean_complete_duration_s`` averages complete
-    bouts only (None when there are none). ``n_bouts``, ``mean_duration_s`` and ``total_s``
-    count every bout.
+    A bout is *complete* only when both of its ends were seen: another behaviour came right
+    before it and another right after. Any other bout is *censored*, because the bird may
+    have kept doing it through the time no behaviour was seen: before the track began or
+    after it ended (the recording's start or end, a bird coming into view or leaving it, a
+    track that broke), across a gap in the track, or through an uncertain window. Its true
+    length is unknown and only a lower bound. Averaging such bouts with complete ones biases
+    the mean downwards, most on short recordings, so ``mean_complete_duration_s`` averages
+    complete bouts only (None when there are none). ``n_bouts``, ``mean_duration_s`` and
+    ``total_s`` count every bout.
     """
     intervals_by_track: dict[int, list[tuple[ActionPrediction, float, float]]] = defaultdict(list)
     for p, start, end in effective_intervals(predictions):

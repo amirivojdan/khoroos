@@ -24,6 +24,7 @@ def checkpoint(path, label="chicken"):
     path.mkdir(parents=True, exist_ok=True)
     (path / "config.json").write_text(json.dumps({"id2label": {"0": label}}))
     (path / "model.safetensors").touch()
+    (path / "video_preprocessor_config.json").write_text("{}")
     return path
 
 
@@ -174,3 +175,36 @@ def test_a_partly_downloaded_snapshot_is_found_offline(settings, monkeypatch):
     monkeypatch.setattr(registry, "snapshot_download", download)
     assert registry.resolve_checkpoint("detector", settings=settings, allow_download=False) == path
     assert registry.checkpoint_status(settings)["detector"]["available"] is True
+
+
+def test_a_download_reports_its_progress(settings, monkeypatch):
+    seen = []
+
+    def download(repo_id, *, cache_dir, local_files_only=False, allow_patterns=None, tqdm_class=None):
+        if local_files_only:
+            raise registry.LocalEntryNotFoundError("not cached")
+        # As huggingface_hub reports bytes: one bar summing every file's.
+        bar = tqdm_class(name="huggingface_hub.snapshot_download", total=0, disable=True)
+        bar.total = 100
+        bar.update(40)
+        bar.update(60)
+        files = tqdm_class(name=None, total=3, disable=True)  # files, not bytes: ignored
+        files.update(3)
+        return str(snapshot(settings, repo_id))
+
+    monkeypatch.setattr(registry, "snapshot_download", download)
+    with registry.reporting_downloads(seen.append):
+        registry.resolve_checkpoint("detector", settings=settings)
+    assert [(p.downloaded_bytes, p.total_bytes, p.done) for p in seen] == [
+        (0, 0, False),
+        (40, 100, False),
+        (100, 100, False),
+        (0, 0, True),
+    ]
+    assert {p.kind for p in seen} == {"detector"}
+    # A cached checkpoint downloads nothing and reports nothing.
+    seen.clear()
+    monkeypatch.setattr(registry, "_cached_snapshot", lambda repo_id, s: snapshot(settings, repo_id))
+    with registry.reporting_downloads(seen.append):
+        registry.resolve_checkpoint("detector", settings=settings)
+    assert seen == []

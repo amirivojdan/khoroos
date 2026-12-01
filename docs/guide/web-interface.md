@@ -64,6 +64,10 @@ The choices appear in the copyable command as `--detector-model`, `--tracker` an
 the models. A picker is replaced by a note when the server uses its own checkpoint or
 repository for that step.
 
+The first analysis or preview with a model this server has not used before downloads it.
+The page says so while it waits, naming the model and how many megabytes have arrived; an
+analysis fetches both of its models before it starts reading the video.
+
 ## Preview the detector and tracker
 
 A full analysis can take longer than the video. **Preview and region of interest** shows
@@ -220,6 +224,17 @@ reading your files through it. Scripts and `curl` are unaffected.
 
     Khoroos does not authenticate web users. Do not expose the server to the public internet.
     Put it behind an authenticated reverse proxy if remote access is required.
+
+A tunnel or reverse proxy forwards requests under its own name, which the server has to
+answer to: add it to `KHOROOS_ALLOWED_HOSTS` (for a Cloudflare quick tunnel, the
+`*.trycloudflare.com` name it prints). A quick tunnel's address is public and unprotected,
+so anyone who learns it can use the server; for anything beyond a short test, use a named
+tunnel behind Cloudflare Access or another login.
+
+Progress reaches the page as a stream of updates. Some proxies hold such a stream back until
+it ends (Cloudflare's quick tunnels do not support it at all). The page notices when no
+update has arrived for a few seconds and asks the server for the job's progress every second
+instead, so progress still shows, a little more coarsely.
 
 ## Storage
 

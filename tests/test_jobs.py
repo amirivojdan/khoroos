@@ -518,7 +518,7 @@ def test_deleting_a_job_keeps_a_video_another_job_uses(manager):
     assert source.exists(), "the second job still needs it"
     manager.cancel(second.job_id)
     assert manager.delete(second.job_id)
-    assert source.exists(), "the second job never owned it"
+    assert not source.exists(), "the manager made it, and nothing refers to it any more"
 
 
 def test_a_server_video_inside_the_jobs_folder_is_not_taken_as_owned(manager):
@@ -528,3 +528,175 @@ def test_a_server_video_inside_the_jobs_folder_is_not_taken_as_owned(manager):
     manager.cancel(job.job_id)
     assert manager.delete(job.job_id)
     assert source.exists()
+
+
+def test_an_uploaded_job_video_staged_for_previews_outlives_the_job(manager):
+    source = manager.settings.jobs_dir / "uploads" / "direct.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"video")
+    job = manager.create_job(source, source.name, AnalysisParams(), owns_video=True)
+    manager._probe = lambda path: {"num_frames": 1}
+    video = manager.stage_video(source, source.name, owned=False)
+    manager.cancel(job.job_id)
+    assert manager.delete(job.job_id)
+    assert source.exists(), "still staged for previews"
+    assert manager.discard_video(video.video_id)
+    assert not source.exists(), "the manager made it, and nothing refers to it any more"
+
+
+def test_a_borrowed_video_inside_the_staged_folder_is_never_deleted(manager):
+    folder = manager.staged_dir / "by-hand"
+    folder.mkdir(parents=True)
+    source, sibling = folder / "picked.mp4", folder / "notes.txt"
+    source.write_bytes(b"video")
+    sibling.write_text("keep me")
+    job = manager.create_job(source, source.name, AnalysisParams())
+    manager.cancel(job.job_id)
+    assert manager.delete(job.job_id)
+    assert source.exists() and sibling.exists()
+
+
+def test_an_upload_folder_keeps_files_it_did_not_make(manager):
+    path = manager.new_staged_path("clip.mp4")
+    path.write_bytes(b"video")
+    stray = path.parent / "stray.txt"
+    stray.write_text("keep me")
+    manager.release(path)
+    assert not path.exists() and stray.exists()
+
+
+def test_a_running_preview_keeps_its_video_until_it_ends(manager):
+    path = manager.new_staged_path("clip.mp4")
+    path.write_bytes(b"video")
+    manager._probe = lambda path: {"num_frames": 1}
+    video = manager.stage_video(path, "clip.mp4", owned=True)
+    with manager.using_staged_video(video.video_id) as held:
+        assert held is video
+        assert manager.discard_video(video.video_id)
+        assert path.exists(), "the preview is still reading it"
+    assert not path.exists() and not path.parent.exists()
+    with manager.using_staged_video(video.video_id) as gone:
+        assert gone is None
+
+
+def test_a_failed_deletion_is_tried_again(manager, monkeypatch):
+    from pathlib import Path
+
+    path = manager.new_staged_path("clip.mp4")
+    path.write_bytes(b"video")
+    real_unlink = Path.unlink
+    failing = {"on": True}
+
+    def unlink(self, missing_ok=False):
+        if failing["on"] and self == path.resolve():
+            raise PermissionError("in use")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    manager.release(path)
+    assert path.exists()
+    manager.release(path)
+    assert path.exists(), "still failing"
+    failing["on"] = False
+    manager.cleanup_expired()
+    assert not path.exists()
+
+
+def test_a_failed_deletion_does_not_stop_the_job_going(manager, monkeypatch):
+    from pathlib import Path
+
+    source = manager.settings.jobs_dir / "upload.mp4"
+    source.write_bytes(b"video")
+    job = manager.create_job(source, source.name, AnalysisParams(), owns_video=True)
+    manager.cancel(job.job_id)
+    real_unlink = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self == source.resolve():
+            raise PermissionError("in use")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert manager.delete(job.job_id)
+    assert manager.get(job.job_id) is None and source.exists()
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    manager.cleanup_expired()
+    assert not source.exists()
+
+
+def test_a_job_folder_stays_while_another_job_analyses_a_file_in_it(manager):
+    first = manager.create_job(manager.settings.jobs_dir / "a.mp4", "a.mp4", AnalysisParams())
+    annotated = manager.job_dir(first.job_id) / "annotated.mp4"
+    annotated.write_bytes(b"video")
+    manager.cancel(first.job_id)
+    # The second job picks the first one's annotated video from the server.
+    second = manager.create_job(annotated, annotated.name, AnalysisParams())
+    assert manager.delete(first.job_id)
+    assert manager.get(first.job_id) is None
+    assert annotated.exists(), "the second job still needs it"
+    manager.cancel(second.job_id)
+    assert manager.delete(second.job_id)
+    assert not annotated.parent.exists(), "gone once nothing reads it"
+
+
+def test_a_job_folder_stays_while_a_staged_video_or_preview_reads_from_it(manager):
+    job = manager.create_job(manager.settings.jobs_dir / "a.mp4", "a.mp4", AnalysisParams())
+    annotated = manager.job_dir(job.job_id) / "annotated.mp4"
+    annotated.write_bytes(b"video")
+    manager._probe = lambda path: {"num_frames": 1}
+    video = manager.stage_video(annotated, annotated.name, owned=False)
+    manager.cancel(job.job_id)
+    with manager.using_staged_video(video.video_id):
+        assert manager.delete(job.job_id)
+        manager.discard_video(video.video_id)
+        assert annotated.exists(), "the preview is still reading it"
+    assert not annotated.parent.exists()
+
+
+def test_expiry_keeps_a_job_folder_another_job_reads(manager):
+    first = manager.create_job(manager.settings.jobs_dir / "a.mp4", "a.mp4", AnalysisParams())
+    annotated = manager.job_dir(first.job_id) / "annotated.mp4"
+    annotated.write_bytes(b"video")
+    manager.cancel(first.job_id)
+    first.finished_at = 0
+    manager.create_job(annotated, annotated.name, AnalysisParams())
+    assert manager.cleanup_expired() == 1
+    assert annotated.exists()
+
+
+def test_a_job_says_which_model_it_is_downloading(manager, tmp_path):
+    from types import SimpleNamespace
+
+    from khoroos.models import registry
+    from khoroos.models.registry import DownloadProgress
+
+    repo = "amirivojdan/khoroos_action_videomae_base"
+    during = {}
+
+    class DownloadingRunner:
+        settings = manager.settings
+
+        def fetch_models(self):
+            observe = registry._download_observer.get()
+            observe(DownloadProgress("action", repo, "fp16"))
+            observe(DownloadProgress("action", repo, "fp16", 50 << 20, 200 << 20))
+            during["download"] = manager.download
+            observe(DownloadProgress("action", repo, "fp16", done=True))
+
+        def run(self, *args, **kwargs):
+            return SimpleNamespace(result=None, overlay=None, export_error=None)
+
+    manager.runner = DownloadingRunner()
+    job = manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams())
+    updates = manager.subscribe(job.job_id)
+    manager._process(job)
+    statuses = []
+    while not updates.empty():
+        statuses.append(updates.get())
+    downloads = [s for s in statuses if s["stage"] == "download"]
+    assert downloads, statuses
+    assert "behaviour model (VideoMAE Base)" in downloads[-1]["message"]
+    assert downloads[-1]["detail"]["download"]["total_bytes"] == 200 << 20
+    assert during["download"]["kind"] == "action"
+    assert manager.download is None
+    assert statuses[-1]["state"] == "completed"

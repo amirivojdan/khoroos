@@ -30,6 +30,7 @@ def write_checkpoint(path, formats=("fp32",), labels=("a", "b", "c"), frames=4):
     (path / "config.json").write_text(
         json.dumps({"id2label": dict(enumerate(labels)), "frames_per_clip": frames})
     )
+    (path / "video_preprocessor_config.json").write_text("{}")
     for fmt in formats:
         weights = path / ACTION_FORMAT_FILES[fmt]
         weights.parent.mkdir(parents=True, exist_ok=True)
@@ -135,7 +136,7 @@ def test_a_cached_snapshot_must_contain_the_selected_format(settings, monkeypatc
         registry.resolve_checkpoint("action", settings=fp16, allow_download=False)
 
     def download(repo_id, active_settings, allow_patterns=None):
-        assert allow_patterns == ["*.json", "model.fp16.safetensors"]
+        assert allow_patterns == ["*.json", "model.fp16.safetensors", "model.fp16.safetensors.index.json"]
         (path / "model.fp16.safetensors").touch()
         return path
 

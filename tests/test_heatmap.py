@@ -6,7 +6,14 @@ import numpy as np
 import pytest
 
 from khoroos.pipeline.types import ActionPrediction
-from khoroos.statistics.heatmap import activity_density, export_heatmaps, heat_rgba
+from khoroos.statistics.heatmap import (
+    activity_density,
+    behaviour_densities,
+    export_heatmaps,
+    heat_rgba,
+    load_heatmaps,
+    presence_density,
+)
 
 
 def window(
@@ -74,11 +81,35 @@ def test_export_writes_the_picture_and_every_density(stub_analyzer, synthetic_vi
     frame = np.zeros((result.video.height, result.video.width, 3), dtype=np.uint8)
     paths = export_heatmaps(result, tmp_path, frame)
     assert paths["heatmap"].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
-    with np.load(paths["heatmaps"]) as archive:
-        assert "all" in archive.files
-        assert int(archive["meta_bin_px"]) == 8
-        labels = {p.label for p in result.predictions if not p.is_uncertain}
-        assert labels <= set(archive.files)
+    presence, behaviours, meta = load_heatmaps(paths["heatmaps"])
+    assert presence.max() > 0
+    assert meta["bin_px"] == 8 and meta["width"] == result.video.width
+    labels = {p.label for p in result.predictions if not p.is_uncertain}
+    assert labels and set(behaviours) == labels
+
+
+@pytest.mark.parametrize("label", ["file", "meta_width", "all", "behaviours", "behaviour_0"])
+def test_any_behaviour_label_survives_the_archive(stub_analyzer, synthetic_video, tmp_path, label):
+    from dataclasses import replace
+
+    from khoroos.config import params_for_preset
+
+    result = stub_analyzer.analyze(
+        synthetic_video, params=params_for_preset("fast", max_duration_seconds=3)
+    )
+    first = result.predictions[0]
+    result.predictions = [
+        replace(first, label="resting", is_uncertain=False),
+        replace(first, track_id=first.track_id + 100, label=label, is_uncertain=False),
+    ]
+    expected = behaviour_densities(result)
+    paths = export_heatmaps(result, tmp_path)
+    presence, behaviours, meta = load_heatmaps(paths["heatmaps"])
+    assert set(behaviours) == {label, "resting"}
+    for name, density in expected.items():
+        np.testing.assert_array_equal(behaviours[name], density)
+    assert meta["width"] == result.video.width
+    np.testing.assert_array_equal(presence, presence_density(result))
 
 
 def test_tracked_time_counts_a_hidden_stretch_as_one_step():
@@ -91,13 +122,41 @@ def test_tracked_time_counts_a_hidden_stretch_as_one_step():
     assert seconds == pytest.approx([0.08, 0.08, 0.08])
 
 
+def test_tracked_time_stops_at_the_end_of_the_analysed_part():
+    from khoroos.pipeline.types import Track, TrackObservation
+    from khoroos.statistics.heatmap import presence_spots
+
+    box = (0.0, 0.0, 10.0, 10.0)
+    # 30 fps, every second frame, 0.1 s analysed: the last detection is 1/30 s before the end.
+    times = (0.0, 2 / 30)
+    track = Track(1, [TrackObservation(2 * i, t, box, 0.9) for i, t in enumerate(times)])
+    seconds = [s for _, s in presence_spots([track], 2 / 30, 0.1)]
+    assert sum(seconds) == pytest.approx(0.1)
+
+
 def test_every_tracked_bird_is_in_the_all_bird_time_map(stub_analyzer, synthetic_video):
     from khoroos.config import params_for_preset
-    from khoroos.statistics.heatmap import activity_densities
 
     # No clip passes this size limit, yet the birds were tracked.
     result = stub_analyzer.analyze(
         synthetic_video, params=params_for_preset("fast", max_duration_seconds=3, min_crop_size=1000)
     )
     assert not result.predictions and result.tracks
-    assert activity_densities(result)["all"].max() > 0
+    assert presence_density(result).max() > 0
+
+
+def test_an_archive_from_0_4_0_still_reads(tmp_path):
+    path = tmp_path / "old.npz"
+    grid = np.ones((2, 3), dtype=np.float32)
+    np.savez_compressed(path, all=grid, feeding=2 * grid, meta_bin_px=np.asarray(8))
+    presence, behaviours, meta = load_heatmaps(path)
+    assert presence.sum() == 6 and set(behaviours) == {"feeding"} and meta == {"bin_px": 8}
+
+
+def test_an_archive_from_a_newer_version_is_refused(tmp_path):
+    from khoroos.statistics.heatmap import ARCHIVE_VERSION
+
+    path = tmp_path / "new.npz"
+    np.savez_compressed(path, format_version=np.asarray(ARCHIVE_VERSION + 1), all=np.ones((1, 1)))
+    with pytest.raises(ValueError, match="Update Khoroos"):
+        load_heatmaps(path)

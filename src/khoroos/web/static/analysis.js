@@ -10,8 +10,10 @@ const HEAT_SIGMA_STEP = 1.1;
 
 /**
  * Effective intervals of the clips, as `effective_intervals` in khoroos.statistics.metrics
- * computes them: per track, adjacent windows split their overlap halfway between centres.
- * Returns `{ p, start, end, seconds }` for each clip with time left.
+ * computes them: per track, each moment a clip covers goes to the covering clip whose centre
+ * is nearest, so clips of one length split their overlap halfway between centres. Returns
+ * `{ p, start, end, seconds }` spans in time order per track; a clip with a shorter one
+ * inside it gets a span on either side.
  */
 function effectiveIntervals(predictions) {
   const byTrack = new Map();
@@ -22,18 +24,55 @@ function effectiveIntervals(predictions) {
     }
   }
   const effective = [];
-  for (const clips of byTrack.values()) {
-    const centre = (p) => (p.start_s + p.end_s) / 2;
-    clips.sort((a, b) => centre(a) - centre(b) || a.start_s - b.start_s);
-    clips.forEach((p, i) => {
-      let start = p.start_s;
-      let end = p.end_s;
-      if (i > 0) start = Math.max(start, (centre(clips[i - 1]) + centre(p)) / 2);
-      if (i + 1 < clips.length) end = Math.min(end, (centre(p) + centre(clips[i + 1])) / 2);
-      if (end > start) effective.push({ p, start, end, seconds: end - start });
+  for (const clips of byTrack.values()) effective.push(...trackSpans(clips));
+  return effective;
+}
+
+function trackSpans(clips) {
+  const centre = (p) => (p.start_s + p.end_s) / 2;
+  const ordered = [...clips].sort((a, b) => centre(a) - centre(b) || a.start_s - b.start_s);
+  const centres = ordered.map(centre);
+  const points = [...new Set(ordered.flatMap((p) => [p.start_s, p.end_s]))].sort((a, b) => a - b);
+  const byStart = ordered.map((_, i) => i).sort((i, j) => ordered[i].start_s - ordered[j].start_s);
+  let following = 0;
+  let active = [];
+  const spans = []; // [index, start, end]
+  for (let k = 0; k + 1 < points.length; k += 1) {
+    const a = points[k];
+    const b = points[k + 1];
+    // The clips covering [a, b) are the same throughout it.
+    while (following < byStart.length && ordered[byStart[following]].start_s <= a) {
+      active.push(byStart[following]);
+      following += 1;
+    }
+    active = active.filter((i) => ordered[i].end_s >= b);
+    const covering = [...active].sort((i, j) => i - j);
+    if (!covering.length) continue;
+    // Which centre is nearest changes only halfway between two of them.
+    const cutSet = new Set();
+    for (const i of covering) {
+      for (const j of covering) {
+        const half = 0.5 * (centres[i] + centres[j]);
+        if (i < j && a < half && half < b) cutSet.add(half);
+      }
+    }
+    const cuts = [...cutSet].sort((x, y) => x - y);
+    const lows = [a, ...cuts];
+    const highs = [...cuts, b];
+    lows.forEach((lo, n) => {
+      const hi = highs[n];
+      const middle = 0.5 * (lo + hi);
+      // The nearest centre; on a tie the earlier clip, by centre then start.
+      let owner = covering[0];
+      for (const i of covering) {
+        if (Math.abs(centres[i] - middle) < Math.abs(centres[owner] - middle)) owner = i;
+      }
+      const last = spans[spans.length - 1];
+      if (last && last[0] === owner && last[2] === lo) last[2] = hi;
+      else spans.push([owner, lo, hi]);
     });
   }
-  return effective;
+  return spans.map(([i, start, end]) => ({ p: ordered[i], start, end, seconds: end - start }));
 }
 
 /** Add `raw` blurred by a Gaussian of `sigma` bins to `bins`: along the rows, then down. */
@@ -102,17 +141,20 @@ function activityDensity(effective, width, height, { behaviour = '', spread = 0.
 /**
  * Tracked bird-time as spots for `activityDensity`, as `presence_spots` in
  * khoroos.statistics.heatmap makes them: each observation of a track (`[t, x1, y1, x2, y2]`
- * rows) holds the time until the next, at most `step` seconds, the detector's spacing.
+ * rows) holds the time until the next, at most `step` seconds, the detector's spacing, and
+ * none past `end`, the end of the analysed part (when given).
  */
-function presenceSpots(tracks, step) {
+function presenceSpots(tracks, step, end = null) {
   const spots = [];
   for (const track of tracks) {
     const rows = track.boxes || [];
     rows.forEach((row, i) => {
       const gap = i + 1 < rows.length ? rows[i + 1][0] - row[0] : step;
+      let seconds = Math.min(gap, step);
+      if (end !== null) seconds = Math.min(seconds, end - row[0]);
       spots.push({
         p: { box: row.slice(1, 5), label: '', uncertain: false },
-        seconds: Math.max(0, Math.min(gap, step)),
+        seconds: Math.max(0, seconds),
       });
     });
   }
@@ -152,6 +194,137 @@ function behaviourAt(index, trackId, t) {
   return found && t < found.end ? found.p : null;
 }
 
+/** States a job does not leave. */
+const JOB_ENDS = new Set(['completed', 'failed', 'cancelled']);
+
+/** Wait before the `attempt`th check after the progress stream drops: 0.5 s doubling to 10 s. */
+function reconnectDelay(attempt) {
+  return Math.min(10000, 500 * 2 ** attempt);
+}
+
+/**
+ * Follow a job until it ends: over its progress stream, and through any drop or stall in it.
+ *
+ * The stream can drop while the job runs (a proxy timeout, a laptop waking, a server
+ * restart). Then the job's status is fetched after `reconnectDelay`; a job still running gets
+ * a new stream, a job that ended is reported, and a failed fetch is tried again, waiting
+ * longer each time. Nothing is assumed from a drop alone.
+ *
+ * The stream can also stall without dropping: some proxies, such as Cloudflare's quick
+ * tunnels, hold a stream's messages back until it ends. The server sends the job's status at
+ * least every few seconds, so a stream silent for `firstWait` after opening, or `quietWait`
+ * after its last message, is taken as held back: it is closed, and the status is fetched
+ * every `pollEvery` until the job ends instead.
+ *
+ * `deps`, so the browser's pieces can be replaced in tests:
+ * - `openStream(onStatus, onDrop)` opens the stream and returns `{ close() }`;
+ * - `fetchStatus()` resolves to the job's status, or to null once the job no longer exists;
+ * - `schedule(fn, ms)` runs `fn` later, and `now()` gives the time in milliseconds;
+ * - `onStatus(status)` gets every status, `onEnd(status)` the last one (null: job gone);
+ * - `firstWait`, `quietWait` and `pollEvery` (ms) override the defaults: 4 s, 12 s and 1 s.
+ *
+ * Returns `{ stop() }`, which ends following without reporting an end.
+ */
+function followJob(deps) {
+  const firstWait = deps.firstWait ?? 4000;
+  const quietWait = deps.quietWait ?? 12000;
+  const pollEvery = deps.pollEvery ?? 1000;
+  let attempt = 0;
+  let stream = null;
+  let over = false;
+  let polling = false;
+  let heard = 0; // messages on the current stream
+  let lastHeard = 0;
+  const close = () => {
+    if (stream) stream.close();
+    stream = null;
+  };
+  const finish = (status) => {
+    over = true;
+    close();
+    deps.onEnd(status);
+  };
+  const report = (status) => {
+    deps.onStatus(status);
+    if (JOB_ENDS.has(status.state)) finish(status);
+  };
+  // Fetch the status every `pollEvery` until the job ends; back off while unreachable.
+  const poll = (delay) => {
+    deps.schedule(() => {
+      if (over) return;
+      deps.fetchStatus().then(
+        (status) => {
+          if (over) return;
+          if (status === null) { finish(null); return; }
+          attempt = 0;
+          report(status);
+          if (!over) poll(pollEvery);
+        },
+        () => {
+          if (over) return;
+          poll(reconnectDelay(attempt));
+          attempt += 1;
+        },
+      );
+    }, delay);
+  };
+  const watch = (current) => {
+    const limit = heard ? quietWait : firstWait;
+    deps.schedule(() => {
+      if (over || polling || stream !== current) return;
+      const quiet = deps.now() - lastHeard;
+      if (quiet < (heard ? quietWait : firstWait)) { watch(current); return; }
+      // Held back somewhere on the way: stop waiting for it.
+      close();
+      polling = true;
+      poll(0);
+    }, Math.max(0, lastHeard + limit - deps.now()));
+  };
+  const connect = () => {
+    heard = 0;
+    lastHeard = deps.now();
+    const current = deps.openStream(
+      (status) => {
+        if (over || polling || stream !== current) return;
+        heard += 1;
+        lastHeard = deps.now();
+        attempt = 0;
+        report(status);
+      },
+      () => {
+        if (over || polling || stream !== current) return;
+        close();
+        check();
+      },
+    );
+    stream = current;
+    watch(current);
+  };
+  const check = () => {
+    const delay = reconnectDelay(attempt);
+    attempt += 1;
+    deps.schedule(() => {
+      if (over || polling) return;
+      deps.fetchStatus().then(
+        (status) => {
+          if (over || polling) return;
+          if (status === null) { finish(null); return; }
+          report(status);
+          if (!over) connect();
+        },
+        () => { if (!over && !polling) check(); },
+      );
+    }, delay);
+  };
+  connect();
+  return {
+    stop() {
+      over = true;
+      close();
+    },
+  };
+}
+
 function roundHalfEven(value) {
   const floor = Math.floor(value);
   const fraction = value - floor;
@@ -168,5 +341,7 @@ if (typeof module !== 'undefined') {
     presenceSpots,
     behaviourIndex,
     behaviourAt,
+    reconnectDelay,
+    followJob,
   };
 }

@@ -186,3 +186,136 @@ def test_an_export_that_fails_part_way_leaves_no_partial_files(tmp_path, stub_an
     with pytest.raises(OSError, match="disk full"):
         export.export_all(result, tmp_path)
     assert list(tmp_path.iterdir()) == [], "nothing published, scratch removed"
+
+
+def test_a_reused_output_folder_keeps_only_the_latest_runs_files(
+    stub_runner, synthetic_video, tmp_path, quick_params
+):
+    first = stub_runner.run(synthetic_video, output_dir=tmp_path, params=quick_params)
+    assert (tmp_path / "heatmap.png").exists()
+    (tmp_path / "annotated.mp4").write_bytes(b"an earlier run's video")
+    (tmp_path / "notes.txt").write_text("the user's own")
+
+    # A second run that tracks no bird writes no heat map and no video.
+    analyze = stub_runner.analyzer.analyze
+
+    def no_birds(*args, **kwargs):
+        result = analyze(*args, **kwargs)
+        result.tracks, result.predictions = [], []
+        return result
+
+    stub_runner.analyzer.analyze = no_birds
+    second = stub_runner.run(synthetic_video, output_dir=tmp_path, params=quick_params)
+    assert first.result.tracks and not second.result.tracks
+    assert (tmp_path / "result.json").exists()
+    assert not (tmp_path / "heatmap.png").exists()
+    assert not (tmp_path / "heatmaps.npz").exists()
+    assert not (tmp_path / "annotated.mp4").exists()
+    assert (tmp_path / "notes.txt").read_text() == "the user's own"
+
+
+def test_a_failing_heat_map_does_not_cost_the_web_worker_its_analysis(
+    stub_runner, synthetic_video, tmp_path, quick_params, monkeypatch
+):
+    from khoroos.statistics import heatmap
+
+    def fail(*args, **kwargs):
+        raise TypeError("not an OSError")
+
+    monkeypatch.setattr(heatmap, "export_heatmaps", fail)
+    artifacts = stub_runner.run(
+        synthetic_video, output_dir=tmp_path, params=quick_params, require_exports=False
+    )
+    assert artifacts.result.predictions
+    assert artifacts.export_error == "not an OSError"
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_a_video_where_the_run_writes_is_refused_not_deleted(
+    stub_runner, synthetic_video, tmp_path, quick_params, alias
+):
+    import shutil
+
+    video = tmp_path / "annotated.mp4"
+    shutil.copy(synthetic_video, video)
+    source = video
+    if alias:
+        source = tmp_path / "link-to-video.mp4"
+        source.symlink_to(video)
+    with pytest.raises(ValueError, match="would write annotated.mp4"):
+        stub_runner.run(source, output_dir=tmp_path, params=quick_params)
+    assert video.read_bytes() == synthetic_video.read_bytes()
+
+
+def test_a_failed_export_leaves_the_earlier_results(
+    stub_runner, synthetic_video, tmp_path, quick_params, monkeypatch
+):
+    stub_runner.run(synthetic_video, output_dir=tmp_path, params=quick_params)
+    earlier = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert {"result.json", "heatmap.png"} <= set(earlier)
+
+    from khoroos.statistics import export
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(export, "export_all", fail)
+    artifacts = stub_runner.run(
+        synthetic_video, output_dir=tmp_path, params=quick_params, require_exports=False
+    )
+    assert artifacts.export_error == "disk full"
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == earlier
+
+
+def test_a_heat_map_failure_after_the_tables_leaves_the_earlier_results(
+    stub_runner, synthetic_video, tmp_path, quick_params, monkeypatch
+):
+    stub_runner.run(synthetic_video, output_dir=tmp_path, params=quick_params)
+    earlier = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert {"result.json", "predictions.csv", "heatmap.png"} <= set(earlier)
+
+    from khoroos.statistics import export, heatmap
+
+    written = []
+    real_export_all = export.export_all
+
+    def tables_then(result, directory):
+        written.append(real_export_all(result, directory))
+        return written[-1]
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(export, "export_all", tables_then)
+    monkeypatch.setattr(heatmap, "export_heatmaps", fail)
+    analyze = stub_runner.analyzer.analyze
+
+    def another_recording(*args, **kwargs):
+        result = analyze(*args, **kwargs)
+        result.video.filename = "new.mp4"
+        return result
+
+    stub_runner.analyzer.analyze = another_recording
+    artifacts = stub_runner.run(
+        synthetic_video, output_dir=tmp_path, params=quick_params, require_exports=False
+    )
+    assert written, "the tables were written before the heat maps failed"
+    assert artifacts.export_error == "disk full"
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == earlier
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".partial-")]
+
+
+def test_a_custom_exporter_reports_where_its_files_end_up(
+    stub_analyzer, synthetic_video, tmp_path, quick_params
+):
+    from khoroos.pipeline.runner import AnalysisRunner
+
+    def export(result, directory):
+        (directory / "tables").mkdir()
+        (directory / "tables" / "summary.txt").write_text("ok")
+        return {"summary": directory / "tables" / "summary.txt"}
+
+    runner = AnalysisRunner(analyzer=stub_analyzer, exporter=export)
+    artifacts = runner.run(synthetic_video, output_dir=tmp_path, params=quick_params)
+    assert artifacts.exports == {"summary": tmp_path / "tables" / "summary.txt"}
+    assert (tmp_path / "tables" / "summary.txt").read_text() == "ok"

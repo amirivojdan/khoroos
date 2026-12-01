@@ -25,7 +25,8 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -36,9 +37,26 @@ from khoroos.config import ACTION_MODELS, DETECTOR_MODELS, AnalysisParams, Setti
 from khoroos.pipeline.types import AnalysisResult, ProgressEvent
 
 if TYPE_CHECKING:  # importing the runner eagerly would pull torch in at web-app startup
+    from khoroos.models.registry import DownloadProgress
     from khoroos.pipeline.runner import AnalysisRunner
 
 logger = logging.getLogger(__name__)
+
+
+def download_message(progress: DownloadProgress) -> str:
+    """A download in words: which model, why, and how far it has got."""
+    models = DETECTOR_MODELS if progress.kind == "detector" else ACTION_MODELS
+    name = next(
+        (m["description"].split(",")[0] for m in models.values() if m["repo"] == progress.repo_id),
+        progress.repo_id,
+    )
+    what = "detector" if progress.kind == "detector" else "behaviour model"
+    text = f"Downloading the {what} ({name}), needed once on this server"
+    if progress.total_bytes:
+        mb = 1024 * 1024
+        done, total = progress.downloaded_bytes / mb, progress.total_bytes / mb
+        return f"{text}: {done:.0f} of {total:.0f} MB"
+    return f"{text}…"
 
 
 class JobState(StrEnum):
@@ -63,9 +81,9 @@ class Job:
     params: AnalysisParams
 
     render_overlay: bool = False
-    #: Whether the job's video is a copy made for it (a direct upload), deleted with it once
-    #: no other job uses it. A video already on the server never is; a staged upload follows
-    #: the staged lifecycle instead.
+    #: Whether the job's video is a copy made for it (a direct upload). The manager then owns
+    #: the file and deletes it once no job or staged entry refers to it. A video already on
+    #: the server is never deleted, wherever it is.
     owns_video: bool = False
     device: str = "cpu"
     #: The published detector and behaviour model to use; None for the server's own.
@@ -116,9 +134,9 @@ class Job:
 class StagedVideo:
     """A video stored on the server for previews and the jobs that follow them.
 
-    An uploaded video (``owned``) lives under ``jobs_dir/staged`` and is deleted once it has
-    gone unused for ``Settings.job_ttl_hours`` and no job refers to it. A video already on
-    the server is only referred to, never deleted.
+    An uploaded video (``owned``) is the manager's: it lives under ``jobs_dir/staged`` and is
+    deleted once it has gone unused for ``Settings.job_ttl_hours`` and no job refers to it. A
+    video already on the server is only referred to, never deleted.
     """
 
     video_id: str
@@ -169,6 +187,18 @@ class JobManager:
         self._runner_action: str | None = None
         self._jobs: dict[str, Job] = {}
         self._videos: dict[str, StagedVideo] = {}
+        #: Files the manager made (uploads), by resolved path, with the folder made for each
+        #: one, if any. Only these are ever deleted; where a file lies never decides it.
+        self._owned: dict[Path, Path | None] = {}
+        #: Files in use by work that holds no job or staged entry, such as a running preview.
+        self._borrowed: Counter[Path] = Counter()
+        #: Owned files whose deletion failed, tried again by :meth:`cleanup_expired`.
+        self._undeleted: set[Path] = set()
+        #: Deleted jobs' folders kept while other work reads a file in them, as when one
+        #: job analyses another's annotated video; removed once nothing does.
+        self._kept_folders: set[Path] = set()
+        #: The model download the worker is waiting on, for anyone to show; None when none.
+        self._download: dict[str, Any] | None = None
         self._tasks: set[_Task] = set()
         self._lock = threading.Lock()
         self._queue: queue.Queue[str | _Task | None] = queue.Queue()
@@ -214,6 +244,8 @@ class JobManager:
             # cannot be registered after close() has taken its cancellation snapshot.
             if self._closed.is_set():
                 raise RuntimeError("Job manager is closed.")
+            if owns_video:
+                self._owned.setdefault(video_path.resolve(), None)
             self._jobs[job.job_id] = job
             self._subscribers[job.job_id] = []
             self._queue.put(job.job_id)
@@ -246,8 +278,10 @@ class JobManager:
     def delete(self, job_id: str) -> bool:
         """Delete a terminal job and its managed artifacts, never an external source video.
 
-        The video goes too only if it was a copy made for this job (``owns_video``) or a
-        staged upload, and no other job or staged entry still refers to it.
+        The video goes too only if the manager made it (a direct or staged upload) and no
+        other job or staged entry still refers to it. The job's folder waits, likewise, while
+        another job, staged video or preview reads a file in it, such as this job's
+        annotated video, and goes once nothing does.
 
         Returns False if the job is absent. Active jobs raise ValueError. Registry changes
         and deletion are serialized so cleanup and HTTP deletion share the same operation.
@@ -260,18 +294,61 @@ class JobManager:
                 raise ValueError("Cancel the job and wait for it to stop before deleting it.")
             directory = self.settings.jobs_dir / job_id
             if directory.exists():
-                shutil.rmtree(directory)
-            source = job.video_path
+                if self._in_use_within_locked(directory, besides=job):
+                    self._kept_folders.add(directory)
+                else:
+                    shutil.rmtree(directory)
             del self._jobs[job_id]
             self._subscribers.pop(job_id, None)
-            if self._is_staged_file(source):
-                # Shared with previews and possibly other jobs: removed once unused.
-                self._remove_unused_staged_file_locked(source)
-            elif job.owns_video:
-                target = source.resolve()
-                if not any(j.video_path.resolve() == target for j in self._jobs.values()):
-                    source.unlink(missing_ok=True)
+            self._release_quietly_locked(job.video_path)
             return True
+
+    def _in_use_within_locked(self, directory: Path, besides: Job | None = None) -> bool:
+        """Whether a job (other than ``besides``), staged video or preview reads a file in
+        ``directory``."""
+        root = directory.resolve()
+        paths = [v.path.resolve() for v in self._videos.values()]
+        paths += [j.video_path.resolve() for j in self._jobs.values() if j is not besides]
+        paths += list(self._borrowed)
+        return any(path.is_relative_to(root) for path in paths)
+
+    def _remove_kept_folders_locked(self) -> None:
+        for directory in list(self._kept_folders):
+            if self._in_use_within_locked(directory):
+                continue
+            try:
+                shutil.rmtree(directory)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not delete %s; will try again later: %s", directory, exc)
+                continue
+            self._kept_folders.discard(directory)
+
+    @contextlib.contextmanager
+    def using_staged_video(self, video_id: str) -> Iterator[StagedVideo | None]:
+        """The staged video, kept on disk until the block ends, or None if unknown.
+
+        For work that reads a staged video without a job, such as a preview, or before its
+        job exists: discarding the video meanwhile leaves its file until the block ends.
+        """
+        with self._lock:
+            video = self._videos.get(video_id)
+            if video is None:
+                target = None
+            else:
+                video.last_used = time.time()
+                target = video.path.resolve()
+                self._borrowed[target] += 1
+        try:
+            yield video
+        finally:
+            if target is not None:
+                with self._lock:
+                    self._borrowed[target] -= 1
+                    if self._borrowed[target] <= 0:
+                        del self._borrowed[target]
+                    self._release_quietly_locked(target)
 
     def job_dir(self, job_id: str) -> Path:
         path = self.settings.jobs_dir / job_id
@@ -290,23 +367,32 @@ class JobManager:
         return self.settings.jobs_dir / "staged"
 
     def new_staged_path(self, filename: str) -> Path:
-        """A fresh path under ``staged_dir`` for an upload named ``filename``."""
+        """A fresh path, in a folder of its own under ``staged_dir``, for an upload.
+
+        The manager owns the file and its folder from here on: :meth:`release` deletes both
+        once nothing refers to the file, as when the upload fails.
+        """
         directory = self.staged_dir / uuid.uuid4().hex[:12]
-        directory.mkdir(parents=True, exist_ok=True)
-        return directory / (Path(filename).name or "video")
+        directory.mkdir(parents=True)
+        path = directory / (Path(filename).name or "video")
+        with self._lock:
+            self._owned[path.resolve()] = directory.resolve()
+        return path
 
     def stage_video(self, path: Path, name: str, *, owned: bool) -> StagedVideo:
         """Register a video for previews and jobs; reads its size, frame rate and length.
 
-        ``owned`` videos (uploads under :attr:`staged_dir`) are deleted when no longer used.
-        A video that cannot be decoded raises :class:`~khoroos.video.reader.VideoReadError`,
-        and an owned one is removed first.
+        ``owned`` videos (uploads) are the manager's and deleted when no longer used. A video
+        that cannot be decoded raises :class:`~khoroos.video.reader.VideoReadError`, and an
+        owned one is removed first.
         """
+        if owned:
+            with self._lock:
+                self._owned.setdefault(path.resolve(), None)
         try:
             info = self._probe(path)
         except Exception:
-            if owned:
-                self._remove_unused_staged_file(path)
+            self.release(path)
             raise
         video = StagedVideo(
             video_id=uuid.uuid4().hex[:12],
@@ -334,8 +420,7 @@ class JobManager:
             video = self._videos.pop(video_id, None)
         if video is None:
             return False
-        if video.owned:
-            self._remove_unused_staged_file(video.path)
+        self.release(video.path)
         return True
 
     def _probe(self, path: Path) -> dict[str, Any]:
@@ -349,24 +434,46 @@ class JobManager:
         finally:
             source.close()
 
-    def _is_staged_file(self, path: Path) -> bool:
-        return path.resolve().is_relative_to(self.staged_dir.resolve())
+    def release(self, path: Path) -> None:
+        """Delete ``path`` if the manager made it and nothing refers to it any more.
 
-    def _remove_unused_staged_file(self, path: Path) -> None:
-        """Delete a staged upload's folder if no staged entry or job refers to it."""
+        Nothing means no job, staged entry or running preview. A file the manager did not
+        make is left alone, wherever it is. The folder made for an upload goes too once
+        empty; anything else put in it is kept. A file that cannot be deleted stays the
+        manager's, and :meth:`cleanup_expired` tries again.
+        """
         with self._lock:
-            self._remove_unused_staged_file_locked(path)
+            self._release_quietly_locked(path)
 
-    def _remove_unused_staged_file_locked(self, path: Path) -> None:
+    def _release_quietly_locked(self, path: Path) -> None:
+        try:
+            self._release_locked(path)
+        except OSError as exc:
+            logger.warning("Could not delete %s; will try again later: %s", path, exc)
+        # Whatever just stopped reading ``path`` may have been the last reader in a kept folder.
+        self._remove_kept_folders_locked()
+
+    def _release_locked(self, path: Path) -> None:
         # Checked and removed under one lock, so a job created meanwhile keeps its video.
-        if not self._is_staged_file(path):
-            return
         target = path.resolve()
-        in_use = any(v.path.resolve() == target for v in self._videos.values()) or any(
-            j.video_path.resolve() == target for j in self._jobs.values()
+        if target not in self._owned:
+            return
+        in_use = (
+            target in self._borrowed
+            or any(v.path.resolve() == target for v in self._videos.values())
+            or any(j.video_path.resolve() == target for j in self._jobs.values())
         )
-        if not in_use:
-            shutil.rmtree(target.parent, ignore_errors=True)
+        if in_use:
+            self._undeleted.discard(target)
+            return
+        self._undeleted.add(target)
+        target.unlink(missing_ok=True)
+        # Forgotten only once gone, so a failed deletion can be tried again.
+        folder = self._owned.pop(target)
+        self._undeleted.discard(target)
+        if folder is not None:
+            with contextlib.suppress(OSError):
+                folder.rmdir()
 
     # -- previews -------------------------------------------------------------
 
@@ -417,14 +524,58 @@ class JobManager:
                 self._tasks.discard(task)
 
     def _run_task(self, task: _Task) -> None:
+        from khoroos.models.registry import reporting_downloads
+
         if not task.future.set_running_or_notify_cancel():
             return
         try:
             self._prepare_runner(task.device, task.detector_model, task.action_model)
             assert self.runner is not None
-            task.future.set_result(task.work(self.runner.analyzer))
+            with reporting_downloads(self._note_download):
+                task.future.set_result(task.work(self.runner.analyzer))
         except BaseException as exc:  # handed to the waiting request
             task.future.set_exception(exc)
+
+    # -- model downloads ----------------------------------------------------
+
+    @property
+    def download(self) -> dict[str, Any] | None:
+        """The model download the worker is waiting on, as
+        :class:`~khoroos.models.registry.DownloadProgress` fields, or None."""
+        with self._lock:
+            return None if self._download is None else dict(self._download)
+
+    def _note_download(self, progress: DownloadProgress) -> None:
+        entry = None
+        if not progress.done:
+            entry = progress.to_dict() | {"message": download_message(progress)}
+        with self._lock:
+            self._download = entry
+
+    def _job_download_observer(self, job: Job) -> Callable[[DownloadProgress], None]:
+        """Report a model download as the job's ``download`` stage, a few times a second."""
+        last = {"at": 0.0, "counted": False}
+
+        def observe(progress: DownloadProgress) -> None:
+            self._note_download(progress)
+            now = time.monotonic()
+            if progress.done:
+                job.stage, job.message, job.detail = "loading", "Loading models", {}
+                last["counted"] = False
+            else:
+                # Bytes arrive from the downloader's threads; once the page has a count, a
+                # few updates a second are plenty.
+                counted = progress.downloaded_bytes > 0
+                if counted and last["counted"] and now - last["at"] < 0.4:
+                    return
+                job.stage = "download"
+                job.message = download_message(progress)
+                job.detail = {"download": progress.to_dict()}
+                last["counted"] = counted
+            last["at"] = now
+            self._publish(job)
+
+        return observe
 
     # -- progress fan-out ---------------------------------------------------
 
@@ -508,20 +659,28 @@ class JobManager:
             job.detail = event.detail
             self._publish(job)
 
+        from khoroos.models.registry import reporting_downloads
+
         try:
             self._prepare_runner(job.device, job.detector_model, job.action_model)
             assert self.runner is not None
-            artifacts = self.runner.run(
-                job.video_path,
-                output_dir=self.job_dir(job.job_id),
-                params=job.params,
-                render_overlay=job.render_overlay,
-                on_progress=on_progress,
-                should_cancel=job._cancel.is_set,
-                # A full disk should not throw away a multi-minute analysis: the result is
-                # already in memory and served from there, only the downloads are lost.
-                require_exports=False,
-            )
+            with reporting_downloads(self._job_download_observer(job)):
+                # Missing models are fetched now, while the page says so, rather than
+                # part-way through the run; an embedder's runner may not offer this.
+                fetch = getattr(self.runner, "fetch_models", None)
+                if fetch is not None:
+                    fetch()
+                artifacts = self.runner.run(
+                    job.video_path,
+                    output_dir=self.job_dir(job.job_id),
+                    params=job.params,
+                    render_overlay=job.render_overlay,
+                    on_progress=on_progress,
+                    should_cancel=job._cancel.is_set,
+                    # A full disk should not throw away a multi-minute analysis: the result
+                    # is already in memory and served from there, only the downloads are lost.
+                    require_exports=False,
+                )
 
             job.result = artifacts.result
             job.overlay_path = artifacts.overlay
@@ -631,6 +790,10 @@ class JobManager:
             stale = [v.video_id for v in self._videos.values() if v.last_used < cutoff]
         for video_id in stale:
             self.discard_video(video_id)
+        with self._lock:
+            for path in list(self._undeleted):
+                self._release_quietly_locked(path)
+            self._remove_kept_folders_locked()
         return removed
 
     def close(self, timeout: float = 5.0) -> None:

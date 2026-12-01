@@ -428,8 +428,54 @@ def test_a_local_checkpoint_is_identified_by_its_weights(tmp_path):
         checkpoint = folder
         format = "fp32"
 
-    entry = _weights(Local(), {"fp32": "model.safetensors"})
+    entry = _weights(Local(), "detector")
     assert entry["sha256"] == hashlib.sha256(b"weights").hexdigest()
+
+
+def test_a_split_checkpoint_is_identified_by_every_file(tmp_path):
+    import hashlib
+    import json
+
+    from khoroos.pipeline.provenance import _weights
+
+    folder = tmp_path / "sharded"
+    (folder / "shards").mkdir(parents=True)
+    # Shard paths may lie in subfolders.
+    shards = {"a.weight": "shards/part-1.safetensors", "b.weight": "shards/part-2.safetensors"}
+    for name in set(shards.values()):
+        (folder / name).write_bytes(name.encode())
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": shards}))
+
+    class Local:
+        checkpoint = folder
+        format = "fp32"
+
+    entry = _weights(Local(), "action")
+    assert set(entry["files"]) == {"model.safetensors.index.json", *shards.values()}
+    assert entry["files"]["shards/part-2.safetensors"] == hashlib.sha256(
+        b"shards/part-2.safetensors"
+    ).hexdigest()
+
+
+def test_onnx_weights_are_identified_by_the_files_the_model_names(tmp_path, onnx_model):
+    from khoroos.pipeline import provenance
+
+    folder = tmp_path / "exported"
+    onnx_model(folder / "onnx" / "model.onnx", "weights.bin")
+
+    class Local:
+        checkpoint = folder
+        format = "onnx-fp32"
+
+    before = provenance._weights(Local(), "detector")
+    assert set(before["files"]) == {"onnx/model.onnx", "onnx/weights.bin"}
+    # Other weights under the same name: the record changes with them.
+    data = bytearray((folder / "onnx" / "weights.bin").read_bytes())
+    data[0] ^= 0xFF
+    (folder / "onnx" / "weights.bin").write_bytes(bytes(data))
+    provenance._sha256.cache_clear()
+    after = provenance._weights(Local(), "detector")
+    assert after["files"]["onnx/weights.bin"] != before["files"]["onnx/weights.bin"]
 
 
 def test_a_run_says_when_most_birds_were_never_classified(stub_analyzer, synthetic_video):

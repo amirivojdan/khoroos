@@ -19,7 +19,7 @@ const state = {
   preset: 'balanced',
   jobId: null,
   result: null,
-  eventSource: null,
+  follow: null, // the running job being followed; see followJob
   focusTrack: null,       // track id the user clicked, or null for the whole flock
   setupStage: 'file',     // current step within the opening-screen setup flow
   overlay: null,          // { tracks: Map, predictions: Map } — see buildOverlayIndex
@@ -39,7 +39,9 @@ const RUN_STEPS = [
   ['save', 'Save the results', null],
 ];
 //: Progress stages reported outside the pipeline proper, and the step each belongs to.
-const STAGE_STEP = { queued: 'probe', loading: 'probe', export: 'save', overlay: 'save' };
+const STAGE_STEP = {
+  queued: 'probe', loading: 'probe', download: 'probe', export: 'save', overlay: 'save',
+};
 
 let GROUP_SLOT = Object.create(null);
 let GROUP_LABEL = Object.create(null);
@@ -1046,6 +1048,30 @@ function loadImage(url) {
   });
 }
 
+/**
+ * Await `promise`, telling `show` every second about any model download the server is
+ * waiting on meanwhile (null once there is none), so a long first wait is explained.
+ */
+async function whileDownloading(promise, show) {
+  let shown = false;
+  let live = true;
+  const check = async () => {
+    try {
+      const { download } = await api('/downloads');
+      if (!live) return;
+      if (download || shown) show(download);
+      shown = Boolean(download);
+    } catch { /* the wait goes on without it */ }
+  };
+  const timer = setInterval(check, 1000);
+  try {
+    return await promise;
+  } finally {
+    live = false;
+    clearInterval(timer);
+  }
+}
+
 /** Run one preview request, keeping only the newest answer and the buttons in step. */
 async function runPreview(kind, work) {
   if (!state.selection) return;
@@ -1063,7 +1089,10 @@ async function runPreview(kind, work) {
       $('#preview-status').textContent += ' The first preview also loads the detector, '
         + 'which can take a while if it has to be downloaded.';
     }
-    const result = await work(request);
+    const waiting = $('#preview-status').textContent;
+    const result = await whileDownloading(work(request), (download) => {
+      if (request === preview.request) previewStatus(download ? `${download.message}…` : waiting);
+    });
     if (request !== preview.request || !result) return;
   } catch (error) {
     if (request === preview.request) previewStatus(error.message, 'error');
@@ -1564,7 +1593,8 @@ $('#copy-cli').addEventListener('click', async () => {
 });
 
 $('#new-analysis').addEventListener('click', () => {
-  if (state.eventSource) state.eventSource.close();
+  if (state.follow) state.follow.stop();
+  state.follow = null;
   stopOverlayLoop();
   $('#player').pause();
   state.jobId = null; state.result = null; state.focusTrack = null; state.overlay = null;
@@ -1597,37 +1627,46 @@ function startWatching(job) {
   state.run = { job };
   renderRunSteps(null);
 
-  if (state.eventSource) state.eventSource.close();
-  const source = new EventSource(`/api/jobs/${job.job_id}/events`);
-  state.eventSource = source;
-
-  source.onmessage = (event) => {
-    const status = JSON.parse(event.data);
-    updateProgress(status);
-    if (['completed', 'failed', 'cancelled'].includes(status.state)) {
-      source.close();
-      state.eventSource = null;
-      if (status.state === 'completed') loadResult(job.job_id);
-      else if (status.state === 'cancelled') showScreen('select');
-      else {
-        $('#running-title').textContent = 'Analysis failed';
-        const message = $('#running-message');
-        message.innerHTML = '';
-        const notice = document.createElement('span');
-        notice.className = 'notice notice-error';
-        notice.textContent = status.error || status.message;
-        message.appendChild(notice);
+  if (state.follow) state.follow.stop();
+  state.follow = followJob({
+    openStream(onStatus, onDrop) {
+      const source = new EventSource(`/api/jobs/${job.job_id}/events`);
+      source.onmessage = (event) => onStatus(JSON.parse(event.data));
+      source.onerror = onDrop;
+      return source;
+    },
+    async fetchStatus() {
+      const response = await fetch(`/api/jobs/${job.job_id}`);
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(response.statusText);
+      return response.json();
+    },
+    schedule: (fn, ms) => setTimeout(fn, ms),
+    now: () => Date.now(),
+    onStatus: updateProgress,
+    onEnd(status) {
+      state.follow = null;
+      if (status === null) {
+        showRunFailure('This analysis no longer exists on the server; it may have expired.');
+      } else if (status.state === 'completed') {
+        loadResult(job.job_id);
+      } else if (status.state === 'cancelled') {
+        showScreen('select');
+      } else {
+        showRunFailure(status.error || status.message);
       }
-    }
-  };
-  source.onerror = () => {
-    // The stream ends when the job terminates; poll once to find out which.
-    source.close();
-    state.eventSource = null;
-    api(`/jobs/${job.job_id}`).then((status) => {
-      if (status.state === 'completed') loadResult(job.job_id);
-    }).catch(() => { /* job vanished */ });
-  };
+    },
+  });
+}
+
+function showRunFailure(text) {
+  $('#running-title').textContent = 'Analysis failed';
+  const message = $('#running-message');
+  message.innerHTML = '';
+  const notice = document.createElement('span');
+  notice.className = 'notice notice-error';
+  notice.textContent = text;
+  message.appendChild(notice);
 }
 
 function updateProgress(status) {
@@ -1713,7 +1752,7 @@ function renderRunSteps(status) {
     chip.textContent = model;
     line.append(' ', chip);
   }
-  const [text] = !status || status.stage === 'loading' || status.stage === 'queued'
+  const [text] = !status || ['loading', 'queued', 'download'].includes(status.stage)
     ? [status?.message || '']
     : stepDetail(status.stage, status);
   if (text) {
@@ -2719,7 +2758,7 @@ function setupHeatLayer(result) {
   // All bird-time is every tracked bird's, classified or not; a behaviour's comes from the
   // clips that labelled it, so it covers only the birds that had a clip classified.
   const step = (result.params?.detection_stride || 1) / (result.video?.fps || 25);
-  const presence = presenceSpots(result.tracks || [], step);
+  const presence = presenceSpots(result.tracks || [], step, result.video?.duration_seconds || null);
   state.heat = { selected: '', effective, presence, cache: new Map() };
   const select = $('#heat-behaviour');
   select.replaceChildren(new Option('All tracked birds', ''));

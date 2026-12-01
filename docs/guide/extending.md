@@ -137,8 +137,11 @@ function receives predictions, video metadata, frame counts, and keyword argumen
 `classes`, `behaviour_groups`, and `bin_seconds`, and returns a JSON-compatible dict.
 
 `AnalysisRunner` accepts `exporter(result, output_dir)` and
-`overlay_renderer(video_path, result, output_path, max_seconds=...)`. The exporter returns
-an artifact-name-to-Path mapping. The built-in renderer uses the analyzer's `source_factory`
+`overlay_renderer(video_path, result, output_path, max_seconds=...)`. The exporter writes
+into the folder it is given and returns an artifact-name-to-Path mapping. That folder is a
+scratch folder inside the output folder: its contents move into the output folder only once
+the exporter (and the heat maps) have finished, and the runner reports the moved paths. An
+exporter that fails leaves the output folder as it was. The built-in renderer uses the analyzer's `source_factory`
 and reads dimensions and frame rate from `VideoReader.info`. It creates and closes a separate
 reader for the rendering pass, including on encoder failure. A supplied custom renderer owns
 its own input handling; its existing function signature is unchanged.

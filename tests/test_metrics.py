@@ -289,3 +289,99 @@ def test_an_uncertain_window_ends_a_bout():
 
 def test_no_frames_still_report_every_population_key():
     assert set(population_stats([])) == set(population_stats([(0.0, 3)]))
+
+
+def test_bouts_next_to_uncertainty_or_a_gap_are_censored():
+    predictions = [
+        make_prediction(label="walking", start=0, end=2),
+        make_prediction(label="feeding", start=2, end=4),
+        make_prediction(label="feeding", start=4, end=6, uncertain=True),
+        make_prediction(label="resting", start=6, end=8),
+        make_prediction(label="walking", start=8, end=10),
+        # Unseen from 10 s to 12 s.
+        make_prediction(label="preening", start=12, end=14),
+        make_prediction(label="walking", start=14, end=16),
+    ]
+    bouts = bout_stats(predictions)
+    # Feeding may have gone on through the uncertain window; resting may have begun in it.
+    assert bouts["feeding"]["n_censored"] == 1
+    assert bouts["feeding"]["mean_complete_duration_s"] is None
+    assert bouts["resting"]["n_censored"] == 1
+    # The middle walking bout ends at the gap, preening starts after it.
+    assert bouts["walking"]["n_censored"] == 3
+    assert bouts["preening"]["n_censored"] == 1
+
+
+def test_a_bout_between_two_others_is_complete():
+    predictions = [
+        make_prediction(label="walking", start=0, end=2),
+        make_prediction(label="feeding", start=2, end=4),
+        make_prediction(label="feeding", start=4, end=6),
+        make_prediction(label="resting", start=6, end=8),
+    ]
+    feeding = bout_stats(predictions)["feeding"]
+    assert feeding["n_bouts"] == 1 and feeding["n_censored"] == 0
+    assert feeding["mean_complete_duration_s"] == pytest.approx(4.0)
+
+
+def _spans(*windows):
+    from khoroos.statistics.metrics import effective_intervals
+
+    predictions = [make_prediction(start=a, end=b, label=f"w{i}") for i, (a, b) in enumerate(windows)]
+    return [(p.label, round(s, 6), round(e, 6)) for p, s, e in effective_intervals(predictions)]
+
+
+@pytest.mark.parametrize(
+    ("windows", "expected"),
+    [
+        # Equal windows overlapping by half: split halfway between centres.
+        ([(0, 2), (1, 3), (2, 4)], [("w0", 0, 1.5), ("w1", 1.5, 2.5), ("w2", 2.5, 4)]),
+        # Equal windows with a gap: nothing is trimmed and the gap stays uncounted.
+        ([(0, 2), (5, 7)], [("w0", 0, 2), ("w1", 5, 7)]),
+        # The review's case: windows of different lengths that do not touch keep all their time.
+        ([(0, 1), (2, 10)], [("w0", 0, 1), ("w1", 2, 10)]),
+        # Different lengths that overlap: the halfway point (4.25) lies past the overlap,
+        # so the split falls at its end and no time is lost.
+        ([(0, 4), (3, 10)], [("w0", 0, 4), ("w1", 4, 10)]),
+        # A short window inside a long one takes the time nearer its centre than the long one's.
+        ([(0, 10), (2, 4)], [("w0", 0, 2), ("w1", 2, 4), ("w0", 4, 10)]),
+        # Identical windows: the time is counted once, for the first.
+        ([(0, 2), (0, 2)], [("w0", 0, 2)]),
+    ],
+)
+def test_effective_intervals_match_values_worked_by_hand(windows, expected):
+    assert sorted(_spans(*windows), key=lambda span: span[1]) == expected
+
+
+def test_observed_time_is_the_union_of_the_windows():
+    import random
+
+    rng = random.Random(3)
+    for _ in range(50):
+        windows = []
+        for _ in range(rng.randint(1, 8)):
+            a = round(rng.uniform(0, 20), 2)
+            windows.append((a, round(a + rng.uniform(0.2, 6), 2)))
+        union, reach = 0.0, None
+        for a, b in sorted(windows):
+            if reach is None or a > reach:
+                union += b - a
+                reach = b
+            elif b > reach:
+                union += b - reach
+                reach = b
+        spans = _spans(*windows)
+        assert sum(e - s for _, s, e in spans) == pytest.approx(union)
+        ordered = sorted(spans, key=lambda span: span[1])
+        assert all(x[2] <= y[1] + 1e-9 for x, y in zip(ordered, ordered[1:], strict=False))
+
+
+def test_a_window_split_in_two_counts_once():
+    predictions = [
+        make_prediction(start=0, end=10, label="resting"),
+        make_prediction(start=2, end=4, label="feeding"),
+    ]
+    budget = time_budget(predictions)
+    assert budget["by_class"]["resting"]["n_windows"] == 1
+    assert budget["by_class"]["resting"]["seconds"] == pytest.approx(8.0)
+    assert budget["total_bird_seconds"] == pytest.approx(10.0)

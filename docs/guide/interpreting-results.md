@@ -6,8 +6,12 @@ It does not infer welfare status or recommend interventions.
 ## Duration and proportions
 
 `time_budget.total_bird_seconds` is the combined observation duration across tracks.
-Overlapping classification windows split their overlap halfway between their centers, so
-budgets do not count overlapping bird-time twice. Gaps remain unobserved.
+Classification windows overlap, so each moment a window covers is counted once, for the
+covering window whose centre is nearest. Windows of one length, as Khoroos makes them, split
+each overlap halfway between their centres; windows of different lengths (from a custom
+window builder) split only where they overlap, and a short window inside a long one takes its
+own time from it. Budgets thus count no bird-time twice and drop none a window covers. Gaps
+remain unobserved.
 
 Each class has a duration, a share of all observed time, a share of confidently labeled time,
 and a window count. Uncertain time remains a separate category. Proportions describe the
@@ -21,11 +25,13 @@ of confirmed trajectories, not a verified count of unique animals.
 Bouts combine adjacent same-label intervals within a track. Reported bout counts and durations
 depend on the window size, sampling stride, confidence cutoff, and tracking continuity.
 
-A bout at the start or end of its track is *censored*: the bird may have been doing it before
-the track began or after it ended, at the start or end of the recording, as the bird came into
-view or left it, or where its track broke. Its recorded length is only a lower bound, so
-averaging it with complete bouts shortens the mean, more so on short recordings and broken
-tracks. Quote `mean_complete_duration_s`, the mean of complete bouts, and report `n_censored`
+A bout is *complete* when both its ends were seen: another behaviour came right before it and
+another right after. Any other bout is *censored*: the bird may have kept doing it through
+time when no behaviour was seen, before the track began or after it ended (the start or end
+of the recording, the bird coming into view or leaving it, a broken track), across a gap in
+the track, or through an uncertain window. Its recorded length is only a lower bound, so
+averaging it with complete bouts shortens the mean, more so on short recordings, broken
+tracks and uncertain footage. Quote `mean_complete_duration_s`, the mean of complete bouts, and report `n_censored`
 with it; the web interface shows the complete-bout mean.
 
 ## Where birds spend their time
@@ -39,6 +45,11 @@ Spots spread over a fraction of the box's size (the **Smoothing** setting) and p
 seconds whatever the bird's size, so colour reads as time spent there. Uncertain windows
 count toward no behaviour. The map is relative: its darkest colour is the busiest spot of
 that video, so compare where activity happens, not how much, between recordings.
+
+A spot keeps its seconds as its peak height, not as its total, so the map does not preserve
+time: summing a zone's cells in `heatmaps.npz` does not give the bird-seconds spent there,
+and a large, near bird adds more to the sum than a small, far one for the same time. For
+time per zone, count the tracks' boxes or the predictions' boxes inside the zone instead.
 
 Only birds with a classified clip appear in the behaviour maps and in every behaviour
 statistic: the time budget, bouts, timelines and per-bird figures. A bird whose clips all

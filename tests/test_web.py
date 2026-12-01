@@ -7,6 +7,7 @@ driven with stub models, or inspected before the worker picks them up.
 from __future__ import annotations
 
 import json
+import threading
 import time
 
 import pytest
@@ -139,9 +140,9 @@ def test_static_index_is_served(client):
     assert "Khoroos" in response.text
     assert 'class="player-stage"' in response.text
     assert 'id="player-overlay"' in response.text
-    assert "styles.css?v=review-2" in response.text
-    assert "analysis.js?v=review-2" in response.text
-    assert "app.js?v=review-2" in response.text
+    assert "styles.css?v=review-5" in response.text
+    assert "analysis.js?v=review-5" in response.text
+    assert "app.js?v=review-5" in response.text
 
 
 def test_a_region_of_interest_is_accepted_and_recorded(stub_client, synthetic_video):
@@ -747,6 +748,28 @@ def test_previews_wait_for_no_analysis(stub_client, synthetic_video, monkeypatch
     assert "analysis is running" in response.json()["detail"]
 
 
+def test_discarding_a_video_mid_preview_waits_for_the_preview(stub_client, synthetic_video):
+    manager = stub_client.app.state.jobs
+    video = stage(stub_client, synthetic_video)
+    path = manager.staged_video(video["video_id"]).path
+    run_preview = manager.run_preview
+
+    def discard_first(work, **kwargs):
+        # As if the user discarded the video while the preview waited for the worker.
+        assert stub_client.delete(f"/api/videos/{video['video_id']}").status_code == 200
+        return run_preview(work, **kwargs)
+
+    manager.run_preview = discard_first
+    try:
+        response = stub_client.post(
+            "/api/preview/detections", json={"video_id": video["video_id"], "device": "cpu"}
+        )
+    finally:
+        manager.run_preview = run_preview
+    assert response.status_code == 200, response.text
+    assert not path.exists(), "deleted once the preview ended"
+
+
 def test_a_job_can_run_on_a_stored_video(stub_client, synthetic_video):
     video = stage(stub_client, synthetic_video)
     response = stub_client.post(
@@ -898,3 +921,49 @@ def test_a_failed_annotated_video_still_completes_the_job(stub_client, stub_runn
     assert status["problems"] == ["The annotated video could not be made: encoder exploded"]
     heatmap = stub_client.get(f"/api/jobs/{status['job_id']}/export/heatmap")
     assert heatmap.status_code == 200 and heatmap.content[:4] == b"\x89PNG"
+
+
+def test_a_quiet_progress_stream_repeats_the_status(tmp_path, monkeypatch):
+    from khoroos.config import AnalysisParams
+    from khoroos.pipeline.jobs import JobManager
+    from khoroos.web import routes
+    from khoroos.web.app import create_app
+
+    # No worker: the job stays queued and sends nothing of its own.
+    monkeypatch.setattr(JobManager, "_run_worker", lambda self: self._closed.wait())
+    monkeypatch.setattr(routes, "HEARTBEAT_SECONDS", 0.05)
+    app = create_app(Settings(cache_dir=tmp_path / "cache", device="cpu"))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        manager = client.app.state.jobs
+        job = manager.create_job(tmp_path / "v.mp4", "v.mp4", AnalysisParams())
+        # The test client hands the stream over only once it ends: end it after a while.
+        timer = threading.Timer(0.5, manager.cancel, [job.job_id])
+        timer.start()
+        try:
+            response = client.get(f"/api/jobs/{job.job_id}/events")
+        finally:
+            timer.cancel()
+        assert "no-transform" in response.headers["cache-control"]
+        states = [
+            json.loads(line[6:])["state"]
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert states[-1] == "cancelled"
+        assert states[:-1].count("queued") >= 3, "the status again while nothing happens"
+
+
+def test_the_download_being_waited_on_is_reported(client):
+    from khoroos.models.registry import DownloadProgress
+
+    assert client.get("/api/downloads").json() == {"download": None}
+    manager = client.app.state.jobs
+    manager._note_download(
+        DownloadProgress("detector", "amirivojdan/khoroos_detector_dfine_l", "fp16", 30 << 20, 120 << 20)
+    )
+    download = client.get("/api/downloads").json()["download"]
+    assert download["kind"] == "detector" and download["total_bytes"] == 120 << 20
+    assert download["message"].startswith("Downloading the detector (D-FINE")
+    assert download["message"].endswith("30 of 120 MB")
+    manager._note_download(DownloadProgress("detector", "x", "fp16", done=True))
+    assert client.get("/api/downloads").json() == {"download": None}

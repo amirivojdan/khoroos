@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import mimetypes
 import os
 import queue
-import shutil
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,16 @@ def _job_or_404(request: Request, job_id: str) -> Job:
 # ---------------------------------------------------------------------------
 # Metadata
 # ---------------------------------------------------------------------------
+
+
+@router.get("/downloads")
+def current_download(request: Request) -> dict[str, Any]:
+    """The model download the server is waiting on, if any, so a page can say why it waits.
+
+    ``download`` is null, or has ``kind``, ``repo_id``, ``format``, ``downloaded_bytes``,
+    ``total_bytes`` (0 until known) and ``message``, the same in words.
+    """
+    return {"download": _manager(request).download}
 
 
 @router.get("/config")
@@ -180,7 +191,7 @@ async def stage_video(
         try:
             await _receive_upload(file, path, request.app.state.settings.max_upload_mb)
         except BaseException:
-            shutil.rmtree(path.parent, ignore_errors=True)
+            manager.release(path)
             raise
         name, owned = file.filename, True
     try:
@@ -198,13 +209,23 @@ def discard_video(request: Request, video_id: str) -> dict[str, bool]:
     return {"deleted": True}
 
 
+_VIDEO_GONE = "Video not found; it may have expired. Choose it again."
+
+
 def _staged_or_404(request: Request, video_id: str) -> StagedVideo:
     video = _manager(request).staged_video(video_id)
     if video is None:
-        raise HTTPException(
-            status_code=404, detail="Video not found; it may have expired. Choose it again."
-        )
+        raise HTTPException(status_code=404, detail=_VIDEO_GONE)
     return video
+
+
+@contextlib.contextmanager
+def _using_staged_or_404(request: Request, video_id: str) -> Iterator[StagedVideo]:
+    """The staged video, kept on disk while the block runs even if it is discarded."""
+    with _manager(request).using_staged_video(video_id) as video:
+        if video is None:
+            raise HTTPException(status_code=404, detail=_VIDEO_GONE)
+        yield video
 
 
 # ---------------------------------------------------------------------------
@@ -254,15 +275,17 @@ def _run_preview(request: Request, body: PreviewRequest, work) -> Any:
     """Run ``work(analyzer, path, params)`` on the analysis worker; HTTP errors for failures."""
     from khoroos.video.reader import VideoReadError
 
-    video = _staged_or_404(request, body.video_id)
     params = body.params()
     try:
-        return _manager(request).run_preview(
-            lambda analyzer: work(analyzer, video.path, params),
-            device=body.device,
-            detector_model=body.detector_model,
-            action_model=body.action_model,
-        )
+        # Held from the lookup until the preview ends, so discarding the video meanwhile
+        # cannot delete the file under it.
+        with _using_staged_or_404(request, body.video_id) as video:
+            return _manager(request).run_preview(
+                lambda analyzer: work(analyzer, video.path, params),
+                device=body.device,
+                detector_model=body.detector_model,
+                action_model=body.action_model,
+            )
     except WorkerBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ValueError, VideoReadError) as exc:
@@ -418,8 +441,10 @@ async def create_job(
         },
     )
 
+    holding = contextlib.ExitStack()
     if video_id:
-        staged = _staged_or_404(request, video_id)
+        # Held until the job refers to it, so a discard meanwhile cannot delete it.
+        staged = holding.enter_context(_using_staged_or_404(request, video_id))
         video_path, original_name = staged.path, staged.name
     elif server_path:
         video_path = _video_path_on_server(server_path)
@@ -437,16 +462,17 @@ async def create_job(
         original_name = file.filename or video_path.name
 
     try:
-        job = manager.create_job(
-            video_path=video_path,
-            original_filename=original_name,
-            params=params,
-            render_overlay=render_overlay,
-            device=selected_device,
-            detector_model=detector_model or None,
-            action_model=action_model or None,
-            owns_video=file is not None and not video_id and not server_path,
-        )
+        with holding:
+            job = manager.create_job(
+                video_path=video_path,
+                original_filename=original_name,
+                params=params,
+                render_overlay=render_overlay,
+                device=selected_device,
+                detector_model=detector_model or None,
+                action_model=action_model or None,
+                owns_video=file is not None and not video_id and not server_path,
+            )
     except BaseException:
         # An upload no job took would otherwise stay on disk for good.
         if file is not None and not video_id and not server_path:
@@ -474,6 +500,10 @@ def cancel_job(request: Request, job_id: str) -> dict[str, Any]:
     return {"cancelled": True}
 
 
+#: Seconds a progress stream may stay quiet before it repeats the job's status.
+HEARTBEAT_SECONDS = 5.0
+
+
 @router.get("/jobs/{job_id}/events")
 async def job_events(request: Request, job_id: str) -> StreamingResponse:
     """Server-sent events carrying progress until the job reaches a terminal state."""
@@ -488,10 +518,17 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
                 if await request.is_disconnected():
                     break
                 try:
-                    payload = await loop.run_in_executor(None, subscription.get, True, 15.0)
+                    payload = await loop.run_in_executor(
+                        None, subscription.get, True, HEARTBEAT_SECONDS
+                    )
                 except queue.Empty:
-                    yield ": keepalive\n\n"  # keeps proxies from closing the connection
-                    continue
+                    # The status again, not a comment: it keeps proxies from closing the
+                    # connection, and the page takes a silent stream as one held back by a
+                    # proxy (see followJob) and fetches the status itself instead.
+                    job = manager.get(job_id)
+                    if job is None:
+                        break
+                    payload = job.status_dict()
 
                 yield f"data: {json.dumps(payload)}\n\n"
                 if payload.get("state") in {
@@ -506,7 +543,8 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
     return StreamingResponse(
         stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        # no-transform: a proxy that compresses the stream has to buffer it to do so.
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
 
 
@@ -541,15 +579,10 @@ def download_export(request: Request, job_id: str, artifact: str) -> FileRespons
     if job.result is None:
         raise HTTPException(status_code=409, detail="Job has not completed.")
 
-    filenames = {
-        "result": "result.json",
-        "metrics": "metrics.json",
-        "predictions": "predictions.csv",
-        "time_budget": "time_budget.csv",
-        "per_bird": "per_bird.csv",
-        "heatmap": "heatmap.png",
-        "heatmaps": "heatmaps.npz",
-    }
+    from khoroos.statistics.export import BUNDLE_FILES
+
+    # The annotated video streams from its own endpoint.
+    filenames = {key: name for key, name in BUNDLE_FILES.items() if key != "overlay"}
     if artifact not in filenames:
         raise HTTPException(status_code=404, detail=f"Unknown export {artifact!r}")
 

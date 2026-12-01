@@ -139,6 +139,20 @@ class VideoAnalyzer:
             self._recognizer = build_recognizer(self.settings)
         return self._recognizer
 
+    def fetch_models(self) -> None:
+        """Download any model checkpoint this analyzer will load and does not have yet.
+
+        Models load on first use, so a missing behaviour model would otherwise be downloaded
+        part-way through an analysis, after detection and tracking. Models supplied by the
+        caller, or already loaded, are left alone.
+        """
+        from khoroos.models.registry import fetch_checkpoint
+
+        if self._detector is None:
+            fetch_checkpoint("detector", self.settings)
+        if self._recognizer is None:
+            fetch_checkpoint("action", self.settings)
+
     def close(self) -> None:
         """Drop loaded models and the device worker threads a multi-device model holds.
 
