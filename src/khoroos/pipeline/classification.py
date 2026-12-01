@@ -49,10 +49,56 @@ def classify_batch(
     missing crops are skipped without shifting later filenames or probability rows.
     The recognizer must validate its probabilities (the pipeline uses SelectedClasses).
     """
+    check_cancel()
+    clips = extract_batch(source, tracklets, recognizer.num_frames, extract_clip)
+    indices = range(start_index, start_index + len(tracklets))
+    return [
+        prediction
+        for _, prediction in classify_clips(
+            tracklets,
+            clips,
+            recognizer,
+            indices=indices,
+            min_confidence=min_confidence,
+            exporter=exporter,
+            check_cancel=check_cancel,
+        )
+    ]
+
+
+def extract_batch(
+    source: VideoReader,
+    tracklets: Sequence[Tracklet],
+    target_frames: int,
+    extract_clip: ClipExtractor,
+) -> list[torch.Tensor | None]:
+    """Each tracklet's clip, or None. The built-in extractor decodes the batch's frames in
+    one pass (:func:`~khoroos.tracking.tracklets.extract_clips`); a custom one is called per
+    clip."""
+    from khoroos.tracking import tracklets as built_in
+
+    if extract_clip is built_in.extract_clip:
+        return built_in.extract_clips(source, tracklets, target_frames=target_frames)
+    return [extract_clip(source, t, target_frames=target_frames) for t in tracklets]
+
+
+def classify_clips(
+    tracklets: Sequence[Tracklet],
+    clips: Sequence[torch.Tensor | None],
+    recognizer: VideoClassifier,
+    *,
+    indices: Sequence[int],
+    min_confidence: float,
+    exporter: TrackletExporter,
+    check_cancel: Callable[[], None],
+) -> list[tuple[int, ActionPrediction]]:
+    """Classify extracted clips; ``(export index, prediction)`` in input order.
+
+    ``indices`` give each tracklet's place in the run, which names its exported files.
+    """
     prepared: list[_PreparedClip] = []
-    for index, tracklet in enumerate(tracklets, start=start_index):
+    for index, tracklet, clip in zip(indices, tracklets, clips, strict=True):
         check_cancel()
-        clip = extract_clip(source, tracklet, target_frames=recognizer.num_frames)
         if clip is None or clip.shape[0] == 0:
             continue
         raw_path = exporter.save("raw", index, tracklet, clip)
@@ -64,14 +110,14 @@ def classify_batch(
     check_cancel()
     probabilities = recognizer.classify([item.tensor for item in prepared])
     classes = list(recognizer.classes)
-    predictions: list[ActionPrediction] = []
+    predictions: list[tuple[int, ActionPrediction]] = []
     for item, row in zip(prepared, probabilities, strict=True):
         check_cancel()
         prediction = _to_prediction(item.tracklet, row, classes, min_confidence)
         exporter.save(
             "classified", item.index, item.tracklet, item.tensor, prediction, item.raw_path
         )
-        predictions.append(prediction)
+        predictions.append((item.index, prediction))
     return predictions
 
 

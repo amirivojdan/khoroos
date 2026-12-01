@@ -50,8 +50,8 @@ uv run ruff check src tests
 ## 4. Publish a GitHub release
 
 The tag is `v` plus the package version in `pyproject.toml`; check it with
-`uv run python -c "import khoroos; print(khoroos.__version__)"` (for 0.5.0, the tag is
-`v0.5.0`). In [GitHub Releases](https://github.com/amirivojdan/khoroos/releases/new):
+`uv run python -c "import khoroos; print(khoroos.__version__)"` (for 0.6.0, the tag is
+`v0.6.0`). In [GitHub Releases](https://github.com/amirivojdan/khoroos/releases/new):
 
 1. Create the tag at the commit containing the reviewed changes, and update
    [CHANGELOG.md](https://github.com/amirivojdan/khoroos/blob/main/CHANGELOG.md) first.

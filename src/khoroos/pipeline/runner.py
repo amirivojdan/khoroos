@@ -203,7 +203,7 @@ class AnalysisRunner:
 
                 render = partial(
                     render,
-                    source_factory=self.analyzer.components.source_factory,
+                    source_factory=self.analyzer.open_video,
                     should_cancel=should_cancel,
                 )
             return render(
@@ -226,7 +226,7 @@ class AnalysisRunner:
     def _still(self, video_path: Path, result: AnalysisResult):
         """The frame halfway through the analysed part, for the heat map to lie over."""
         try:
-            source = self.analyzer.components.source_factory(video_path)
+            source = self.analyzer.open_video(video_path)
             try:
                 index = max(0, min(source.info.num_frames, result.video.num_frames) // 2)
                 frame = source.get_frames([index])[0]

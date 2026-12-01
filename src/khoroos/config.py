@@ -558,6 +558,10 @@ class Settings(BaseSettings):
     #: ``cuda`` / ``cpu`` / ``mps``; ``auto`` picks the best single device. Several devices
     #: — ``all``, or a list like ``cuda:0,cuda:1`` — split each analysis across them.
     device: str = "auto"
+    #: Where videos are decoded: ``cpu`` (the default), or ``cuda`` / ``cuda:<index>`` for the
+    #: GPU's video decoder (NVDEC). GPU decoding spares the CPU, but its pixels differ
+    #: slightly from the CPU's, which the models were trained on, so results can shift.
+    decode_device: str = "cpu"
     behaviour_groups: dict[str, list[str]] = Field(
         default_factory=lambda: {name: list(members) for name, members in BEHAVIOUR_GROUPS.items()}
     )
@@ -574,6 +578,14 @@ class Settings(BaseSettings):
                 "list of those, e.g. cuda:0,cuda:1"
             )
         return ",".join(parts)
+
+    @field_validator("decode_device")
+    @classmethod
+    def validate_decode_device(cls, value):
+        value = str(value).strip().lower()
+        if not re.fullmatch(r"cpu|cuda(:\d+)?", value):
+            raise ValueError("decode_device must be cpu, cuda, or cuda:<index>")
+        return value
 
     @field_validator("behaviour_groups", mode="before")
     @classmethod

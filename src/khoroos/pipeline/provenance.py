@@ -106,6 +106,8 @@ def run_provenance(
         "platform": platform.platform(),
         "packages": package_versions(),
         "devices": devices,
+        # GPU-decoded pixels differ slightly from CPU-decoded ones, so results can too.
+        "decode_device": settings.decode_device,
     }
     detector_weights = _weights(detector, "detector")
     if detector_weights:

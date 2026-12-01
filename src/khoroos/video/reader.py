@@ -29,9 +29,21 @@ class VideoSource(VideoReader):
 
     Frames are returned as ``(C, H, W)`` uint8 tensors in RGB, matching what the
     training-time decoder produced.
+
+    ``device`` is where frames are decoded: ``cpu``, or ``cuda`` / ``cuda:<index>`` for the
+    GPU's video decoder. Frames are returned on the CPU either way, so everything after
+    decoding is the same; GPU-decoded pixels differ slightly from CPU-decoded ones. A GPU
+    decoder fails when used from a thread other than the one that opened it, so keep it to
+    that thread (:attr:`thread_bound`).
+
+    ``num_threads`` is FFmpeg's decoding threads on the CPU; 0, the default, lets FFmpeg
+    choose from the CPU count. torchcodec's own default is one thread, which leaves a
+    long-GOP video (a keyframe every several seconds) decoding on one core while the GPUs
+    wait. The frames are the same either way: H.264 and HEVC decode bit-exactly whatever
+    the thread count.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, num_threads: int = 0, device: str = "cpu") -> None:
         try:
             from torchcodec.decoders import VideoDecoder
         except ImportError as exc:  # pragma: no cover - dependency is declared
@@ -44,10 +56,15 @@ class VideoSource(VideoReader):
         if not self.path.exists():
             raise VideoReadError(f"Video not found: {self.path}")
 
+        self.device = device
+        options: dict = {"num_ffmpeg_threads": num_threads}
+        if device != "cpu":
+            options["device"] = device
         try:
-            self._decoder = VideoDecoder(str(self.path))
+            self._decoder = VideoDecoder(str(self.path), **options)
         except Exception as exc:
-            raise VideoReadError(f"Could not open video {self.path}: {exc}") from exc
+            where = "" if device == "cpu" else f" on {device} (KHOROOS_DECODE_DEVICE)"
+            raise VideoReadError(f"Could not open video {self.path}{where}: {exc}") from exc
 
         meta = self._decoder.metadata
         fps = float(meta.average_fps or 0.0)
@@ -74,6 +91,11 @@ class VideoSource(VideoReader):
     # -- properties --------------------------------------------------------
 
     @property
+    def thread_bound(self) -> bool:
+        """Whether frames must be read on the thread that opened the video (GPU decoding)."""
+        return self.device != "cpu"
+
+    @property
     def fps(self) -> float:
         return self.info.fps
 
@@ -97,7 +119,9 @@ class VideoSource(VideoReader):
         if not idx:
             return torch.zeros((0, 3, self.height, self.width), dtype=torch.uint8)
         clamped = [max(0, min(self.num_frames - 1, i)) for i in idx]
-        return self._decoder.get_frames_at(indices=clamped).data
+        frames = self._decoder.get_frames_at(indices=clamped).data
+        # Decoded on a GPU, frames come back to the CPU, where cropping and export expect them.
+        return frames if frames.device.type == "cpu" else frames.cpu()
 
     def get_frame(self, index: int) -> torch.Tensor:
         """Fetch a single frame as a ``(C, H, W)`` uint8 tensor."""

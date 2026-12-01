@@ -14,6 +14,7 @@ Every `Settings` field has a `KHOROOS_`-prefixed environment variable.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `KHOROOS_DEVICE` | `auto` | `cuda`, `cpu`, `mps`, automatic selection, or several devices: `all` / `cuda:0,cuda:1` |
+| `KHOROOS_DECODE_DEVICE` | `cpu` | Where videos are decoded: `cpu`, or `cuda` / `cuda:<index>` for the GPU's decoder; see [decoding on the GPU](#decoding-on-the-gpu) |
 | `KHOROOS_USE_BF16` | `true` | Use bfloat16 autocast on CUDA |
 | `KHOROOS_CACHE_DIR` | Platform cache directory | Model, upload, and job storage |
 | `KHOROOS_DETECTOR_MODEL` | `dfine-l` | Detector: `yolox-s`, `yolox-m`, `yolox-l`, `dfine-n`, `dfine-s`, `dfine-m`, `dfine-l`, `dfine-x` |
@@ -314,10 +315,51 @@ khoroos analyze farm.mp4 --device all --detection-batch-size 32 --action-batch-s
 This matters most for `action_batch_size`, which defaults to 4 and would otherwise leave
 each of two GPUs working on two clips at a time.
 
-Both stages benefit. Detection is a straight batch split. In the classify stage only the
-forward pass is shared out — clips are still cut from the video one at a time on the main
-thread. The VideoMAE models are fast, so extraction takes a noticeable share of the stage
-and a second GPU gains less there than in detection.
+Both stages benefit. Detection is a straight batch split. In the classify stage the forward
+pass is shared out, while one CPU thread cuts the clips from the video, a group of 32
+clips at a time, ahead of the GPUs (see [decoding speed](#decoding-speed)). When decoding is
+the slower side, a second GPU gains less there than in detection.
+
+## Decoding speed
+
+Decoding the video is CPU work, and on long recordings it can take longer than the models.
+Khoroos lets FFmpeg decode on as many threads as it chooses for the CPU (typically up to
+16 for H.264). In the classify stage it also:
+
+- orders the clips by time and decodes 32 at a time in a single pass forward, cutting every
+  clip from the frames as they go by, so clips that overlap in time share their decoding;
+- decodes the next group while the models classify the current one.
+
+This matters most for videos with keyframes far apart. Many security cameras and NVRs put
+one every 10 seconds or more, and cutting each clip on its own then means decoding up to
+that much video again from the last keyframe. On a 1080p video with a keyframe every 12.5
+seconds, extracting 144 clips went from 1.8 clips per second (one thread, one clip at a
+time) to 30 per second on a 20-core CPU, with identical clips. The frames are the same
+whatever the thread count, so results do not change.
+
+### Decoding on the GPU
+
+`--decode-device cuda` (or `cuda:1`, or `KHOROOS_DECODE_DEVICE`) decodes on the GPU's video
+decoder (NVDEC) instead, for both `khoroos analyze` and `khoroos ui`. It is off by default
+(`cpu`) because GPU-decoded pixels differ slightly from CPU-decoded ones (by up to 2 of 255
+in our tests), and the models were trained on CPU-decoded frames. Scores shift a little, so
+a detection or behaviour near its threshold can change. Each result records the setting in
+`provenance.decode_device`.
+
+Use it when the CPU, not the GPU, holds an analysis back: few CPU cores beside a large GPU,
+or several analyses at once. With a capable CPU it is no faster: on a 20-core machine, 20 s
+of 1080p video at 100 fps took 31 s with GPU decoding against 24 s on the CPU, because a GPU
+decoder cannot read ahead on a second thread while the models run. In that test 109 of 124
+windows matched between the two runs, and 107 of those got the same label: small pixel
+differences moved a few detections, and with them some track breaks and windows. Frames come back to the CPU after decoding, so the rest of the
+pipeline is unchanged. NVDEC handles fewer codecs and pixel formats than FFmpeg on the CPU,
+and an unsupported video fails to open with the decode device named in the error.
+
+To check a video's keyframe spacing:
+
+```bash
+ffprobe -v error -select_streams v -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 video.mp4 | head
+```
 
 ### Reproducibility
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +35,7 @@ from khoroos.interfaces import (
 )
 from khoroos.models.card import per_class_f1, per_class_support
 from khoroos.models.selection import SelectedClasses
-from khoroos.pipeline.classification import classify_batch
+from khoroos.pipeline.classification import classify_clips, extract_batch
 from khoroos.pipeline.components import PipelineComponents
 from khoroos.pipeline.provenance import run_provenance
 from khoroos.pipeline.types import (
@@ -49,6 +50,10 @@ from khoroos.pipeline.types import (
 from khoroos.video.tracklet_export import TrackletExporter
 
 logger = logging.getLogger(__name__)
+
+#: Clips decoded in one pass in the classify stage, in time order (see
+#: :func:`~khoroos.tracking.tracklets.extract_clips`); at least one classifier batch.
+CLIPS_PER_DECODE = 32
 
 # Relative cost of each stage, used to turn per-stage progress into one overall bar.
 _STAGE_WEIGHTS = {
@@ -138,6 +143,18 @@ class VideoAnalyzer:
 
             self._recognizer = build_recognizer(self.settings)
         return self._recognizer
+
+    def open_video(self, path: str | Path) -> VideoReader:
+        """Open ``path`` with the components' reader, decoding on ``Settings.decode_device``.
+
+        A custom ``source_factory`` is called with the path alone and decides for itself.
+        """
+        from khoroos.video.reader import VideoSource
+
+        factory = self.components.source_factory
+        if factory is VideoSource:
+            return VideoSource(path, device=self.settings.decode_device)
+        return factory(path)
 
     def fetch_models(self) -> None:
         """Download any model checkpoint this analyzer will load and does not have yet.
@@ -256,7 +273,7 @@ class VideoAnalyzer:
         """Run the pipeline, yielding progress events then the final result."""
         params = params or params_for_preset(preset)
         yield ProgressEvent("probe", 0.0, "Opening video")
-        source = self.components.source_factory(video_path)
+        source = self.open_video(video_path)
         try:
             yield from self._run(source, params, should_cancel)
         finally:
@@ -449,34 +466,63 @@ class VideoAnalyzer:
             classify_started = time.perf_counter()
 
             yield progress("classify", 0.0, "Recognising actions")
-            for start in range(0, len(tracklets), batch_size):
-                check_cancel()
-                predictions.extend(
-                    classify_batch(
-                        source,
-                        tracklets[start : start + batch_size],
-                        recognizer,
-                        start_index=start,
-                        min_confidence=params.min_confidence,
-                        extract_clip=self.components.clip_extractor,
-                        exporter=tracklet_exporter,
-                        check_cancel=check_cancel,
-                    )
-                )
+            # Clips are decoded in groups that follow the video's time, not the tracks: a
+            # group's clips then share most of their frames, and one pass decodes them all.
+            # Groups are larger than the classifier's batch, which is small by default, so
+            # each pass serves several batches. Results keep the tracklets' order, and
+            # exported clips their names.
+            order = sorted(
+                range(len(tracklets)), key=lambda i: (tracklets[i].frame_indices[0], i)
+            )
+            group_size = max(batch_size, CLIPS_PER_DECODE)
+            groups = [order[i : i + group_size] for i in range(0, len(order), group_size)]
+            extract = self.components.clip_extractor
 
-                done_clips = min(start + batch_size, len(tracklets))
-                elapsed = time.perf_counter() - classify_started
-                rate = done_clips / elapsed if elapsed > 0 else 0.0
-                eta = (len(tracklets) - done_clips) / rate if rate > 0 else None
-                yield progress(
-                    "classify",
-                    done_clips / len(tracklets),
-                    f"Recognising actions — clip {done_clips}/{len(tracklets)}",
-                    clips_done=done_clips,
-                    clips_total=len(tracklets),
-                    clips_per_s=round(rate, 2),
-                    eta_s=round(eta, 1) if eta else None,
-                )
+            def decode(group: list[int]) -> list:
+                chosen = [tracklets[i] for i in group]
+                return extract_batch(source, chosen, recognizer.num_frames, extract)
+
+            indexed: list[tuple[int, ActionPrediction]] = []
+            done_clips = 0
+            # One thread decodes the next group while the models classify this one;
+            # decoding releases the GIL, so the two overlap. A GPU decoder works only on the
+            # thread that opened it, so it decodes each group in turn here instead.
+            ahead = not getattr(source, "thread_bound", False)
+            with ThreadPoolExecutor(1, thread_name_prefix="khoroos-decode") as decoder:
+                upcoming = decoder.submit(decode, groups[0]) if ahead else None
+                for number, group in enumerate(groups):
+                    check_cancel()
+                    group_clips = upcoming.result() if upcoming is not None else decode(group)
+                    if ahead and number + 1 < len(groups):
+                        upcoming = decoder.submit(decode, groups[number + 1])
+                    for first in range(0, len(group), batch_size):
+                        batch = group[first : first + batch_size]
+                        indexed.extend(
+                            classify_clips(
+                                [tracklets[i] for i in batch],
+                                group_clips[first : first + batch_size],
+                                recognizer,
+                                indices=batch,
+                                min_confidence=params.min_confidence,
+                                exporter=tracklet_exporter,
+                                check_cancel=check_cancel,
+                            )
+                        )
+
+                        done_clips += len(batch)
+                        elapsed = time.perf_counter() - classify_started
+                        rate = done_clips / elapsed if elapsed > 0 else 0.0
+                        eta = (len(tracklets) - done_clips) / rate if rate > 0 else None
+                        yield progress(
+                            "classify",
+                            done_clips / len(tracklets),
+                            f"Recognising actions — clip {done_clips}/{len(tracklets)}",
+                            clips_done=done_clips,
+                            clips_total=len(tracklets),
+                            clips_per_s=round(rate, 2),
+                            eta_s=round(eta, 1) if eta else None,
+                        )
+            predictions = [prediction for _, prediction in sorted(indexed, key=lambda x: x[0])]
 
         # -- 6. metrics -----------------------------------------------------
         yield progress("metrics", 0.2, "Computing descriptive statistics")

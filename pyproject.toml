@@ -1,6 +1,6 @@
 [project]
 name = "khoroos"
-version = "0.5.0"
+version = "0.6.0"
 description = "A toolkit for poultry behavior analysis."
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"

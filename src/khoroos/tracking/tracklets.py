@@ -12,6 +12,7 @@ the same gates that selected training clips should select inference clips.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -228,6 +229,36 @@ def build_tracklets(
     return tracklets, rejects
 
 
+def _clip_frames(
+    tracklet: Tracklet, target_frames: int | None
+) -> tuple[list[int], np.ndarray] | None:
+    """The frames a tracklet's clip is cut from and the crop centre on each, or None."""
+    crop_w, crop_h = tracklet.crop_size
+    if crop_w <= 0 or crop_h <= 0:
+        return None
+    indices = tracklet.frame_indices
+    centers = tracklet.centers
+    # Optionally thin the window before decoding: the model only sees `target_frames`
+    # anyway, so decoding more is wasted work on long windows.
+    if target_frames is not None and len(indices) > target_frames:
+        pick = np.round(np.linspace(0, len(indices) - 1, target_frames)).astype(int)
+        indices = [indices[i] for i in pick]
+        centers = centers[pick]
+    return list(indices), centers
+
+
+def _crop(frame: torch.Tensor, center, crop_size: tuple[int, int]) -> torch.Tensor:
+    """The ``crop_size`` window around ``center`` in a ``(C, H, W)`` frame, kept inside it."""
+    _, height, width = frame.shape
+    crop_w, crop_h = min(crop_size[0], width), min(crop_size[1], height)
+    x1 = int(round(float(center[0]) - crop_w / 2))
+    y1 = int(round(float(center[1]) - crop_h / 2))
+    # Clamp the window inside the frame, preserving its size.
+    x1 = max(0, min(x1, width - crop_w))
+    y1 = max(0, min(y1, height - crop_h))
+    return frame[:, y1 : y1 + crop_h, x1 : x1 + crop_w]
+
+
 def extract_clip(
     source: VideoReader,
     tracklet: Tracklet,
@@ -237,38 +268,71 @@ def extract_clip(
 
     Unlike the dataset-generation script, nothing is written to disk. Frames whose crop
     window would fall outside the image are clamped back inside rather than dropped, so a
-    bird near a wall still yields a full-length clip.
+    bird near a wall still yields a full-length clip. For many clips, :func:`extract_clips`
+    gives the same clips much faster.
     """
-    crop_w, crop_h = tracklet.crop_size
-    if crop_w <= 0 or crop_h <= 0:
+    plan = _clip_frames(tracklet, target_frames)
+    if plan is None:
         return None
-
-    indices = tracklet.frame_indices
-    centers = tracklet.centers
-
-    # Optionally thin the window before decoding: the model only sees `target_frames`
-    # anyway, so decoding more is wasted work on long windows.
-    if target_frames is not None and len(indices) > target_frames:
-        pick = np.round(np.linspace(0, len(indices) - 1, target_frames)).astype(int)
-        indices = [indices[i] for i in pick]
-        centers = centers[pick]
-
+    indices, centers = plan
     frames = source.get_frames(indices)  # (T, C, H, W)
     if frames.shape[0] == 0:
         return None
+    return torch.stack(
+        [_crop(frames[i], centers[i], tracklet.crop_size) for i in range(frames.shape[0])]
+    )
 
-    _, _, height, width = frames.shape
-    crop_w = min(crop_w, width)
-    crop_h = min(crop_h, height)
 
-    crops = []
-    for i in range(frames.shape[0]):
-        cx, cy = float(centers[i][0]), float(centers[i][1])
-        x1 = int(round(cx - crop_w / 2))
-        y1 = int(round(cy - crop_h / 2))
-        # Clamp the window inside the frame, preserving its size.
-        x1 = max(0, min(x1, width - crop_w))
-        y1 = max(0, min(y1, height - crop_h))
-        crops.append(frames[i, :, y1 : y1 + crop_h, x1 : x1 + crop_w])
+#: Frames :func:`extract_clips` decodes at a time: enough for a smooth forward pass, few
+#: enough to keep memory small (16 frames of 4K video are about 400 MB).
+DECODE_CHUNK = 16
 
-    return torch.stack(crops)
+
+def extract_clips(
+    source: VideoReader,
+    tracklets: Sequence[Tracklet],
+    target_frames: int | None = None,
+) -> list[torch.Tensor | None]:
+    """:func:`extract_clip` for each tracklet, decoding each frame they need once.
+
+    Decoding one clip at a time seeks back to a keyframe for every clip; on a video with a
+    keyframe every few seconds, that decodes seconds of video per clip, most of it again for
+    the next. Here the frames of every clip are decoded together, in order, in one pass
+    forward, and each clip's crops cut from them as they go by. Clips that lie close in time
+    share most of their frames, so give tracklets ordered by time for the most gain. The
+    clips are identical to :func:`extract_clip`'s.
+    """
+    plans = [_clip_frames(t, target_frames) for t in tracklets]
+    last = getattr(getattr(source, "info", None), "num_frames", None)
+
+    def clamp(index: int) -> int:
+        # As VideoSource.get_frames does for a single clip.
+        return max(0, min(last - 1, index)) if last else index
+
+    wanted: dict[int, list[tuple[int, int]]] = {}  # frame -> (clip, position)
+    for clip, plan in enumerate(plans):
+        if plan is not None:
+            for position, index in enumerate(plan[0]):
+                wanted.setdefault(clamp(index), []).append((clip, position))
+
+    crops: list[list[torch.Tensor | None]] = [
+        [None] * len(plan[0]) if plan is not None else [] for plan in plans
+    ]
+    order = sorted(wanted)
+    for start in range(0, len(order), DECODE_CHUNK):
+        chunk = order[start : start + DECODE_CHUNK]
+        frames = source.get_frames(chunk)
+        for frame, index in zip(frames, chunk, strict=True):
+            for clip, position in wanted[index]:
+                # Cloned so a clip keeps only its crop, not the whole decoded frame.
+                crops[clip][position] = _crop(
+                    frame, plans[clip][1][position], tracklets[clip].crop_size
+                ).clone()
+
+    clips: list[torch.Tensor | None] = []
+    for parts in crops:
+        if not parts or any(part is None for part in parts):
+            clips.append(None)
+        else:
+            clips.append(torch.stack(parts))
+    return clips

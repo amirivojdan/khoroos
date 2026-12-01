@@ -63,6 +63,15 @@ DetectorModelOption = Annotated[
         help=f"Detector: {', '.join(DETECTOR_MODELS)}. See `khoroos models list`.",
     ),
 ]
+DecodeDeviceOption = Annotated[
+    str | None,
+    typer.Option(
+        "--decode-device",
+        help="Where to decode the video: cpu (default), or cuda / cuda:<index> for the GPU's "
+        "video decoder. GPU decoding spares the CPU but its pixels differ slightly, so "
+        "results can shift.",
+    ),
+]
 DetectorFormatOption = Annotated[
     str | None,
     typer.Option(
@@ -185,6 +194,7 @@ def analyze(
     action_format: ActionFormatOption = None,
     detector_model: DetectorModelOption = None,
     detector_format: DetectorFormatOption = None,
+    decode_device: DecodeDeviceOption = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
 ) -> None:
     """Analyse videos and write each one's results to a directory."""
@@ -210,6 +220,7 @@ def analyze(
         action_format=action_format,
         detector_model=detector_model,
         detector_format=detector_format,
+        decode_device=decode_device,
     )
 
     try:
@@ -353,6 +364,7 @@ def ui(
     action_format: ActionFormatOption = None,
     detector_model: DetectorModelOption = None,
     detector_format: DetectorFormatOption = None,
+    decode_device: DecodeDeviceOption = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
 ) -> None:
     """Launch the web interface."""
@@ -366,6 +378,7 @@ def ui(
         action_format=action_format,
         detector_model=detector_model,
         detector_format=detector_format,
+        decode_device=decode_device,
     )
 
     try:

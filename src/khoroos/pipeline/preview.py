@@ -202,7 +202,7 @@ def preview_detections(
     applies one.
     """
     params = _resolve(analyzer, params, preset)
-    source = analyzer.components.source_factory(video_path)
+    source = analyzer.open_video(video_path)
     try:
         info = source.info
         if seconds is None:
@@ -251,7 +251,7 @@ def preview_tracking(
     if not 0 < duration_seconds <= MAX_PREVIEW_SECONDS:
         raise ValueError(f"duration_seconds must be within 0 and {MAX_PREVIEW_SECONDS:g}")
     params = _resolve(analyzer, params, preset)
-    source = analyzer.components.source_factory(video_path)
+    source = analyzer.open_video(video_path)
     try:
         info = source.info
         start = _frame_at(start_seconds, info.fps, info.num_frames)

@@ -80,7 +80,7 @@ annotated video; `result.json` keeps every probability and a provenance record;
 | --- | --- | --- |
 | Medium | Job state and SSE delivery span threads, and subscriber queues are unbounded. The page's recovery from a dropped stream is tested under Node with a fake stream and clock, not in a browser. | Publish consistent status snapshots and bound subscriber buffering; test terminal-event delivery on the server side. |
 | Medium | Browser behaviour beyond `analysis.js` (setup, progress, keyboard access, review) is not exercised by the test suite. | Add executable browser tests for these flows. |
-| Medium | Metrics repeatedly partition the same predictions, while crop extraction repeats source-frame requests. | Share the interval partition within a metrics call; benchmark a bounded batch-level decode-reuse helper. |
+| Medium | Metrics repeatedly partition the same predictions. | Share the interval partition within a metrics call. |
 | Medium | Full results and dense geometry are retained for long recordings; job history disappears after restart. | Add durable per-job manifests and compact review queries with explicit memory limits. |
 | Medium | Source time assumes a constant frame rate (documented in the outputs guide). | Specify a timestamp contract before introducing variable-rate support. |
 | Medium | Type checking is not enforced; locked CI does not cover fresh dependency resolution. | Introduce a gradual core-contract type baseline and a fresh-wheel decode/import smoke check. |
